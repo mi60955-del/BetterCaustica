@@ -1,4 +1,8 @@
-# BetterCaustica
+<br><br>
+
+<h1 align = "center">BetterCaustica</h1>
+
+<p align = "center">Ray-traced renderer</p>
 
 English | [简体中文](README.zh_cn.md)
 
@@ -10,7 +14,7 @@ NVIDIA DLSS features while keeping Minecraft's familiar UI and gameplay intact.
 Both are early software. Expect bugs, missing visual cases, and frequent
 changes while the renderer is being built.
 
-![Caustica ray-traced Minecraft scene](docs/gallery/2026-10-01_00.38.05.jpg)
+![Caustica ray-traced Minecraft scene](docs/gallery/2026-11-28_13.48.18.jpg)
 
 ## What this fork adds
 
@@ -38,9 +42,8 @@ Maintained by island_i. On top of upstream Caustica:
 - Mod Menu and Sodium Config API entry points for the settings screen
 - An in-game ray-tracing toggle (F9 by default)
 - An accumulated still render (F10 by default): the frames you are looking at
-  are averaged into one PNG while the game keeps running — endlessly if you
-  like, at a resolution of its own, with a denoiser — with DLSS-RR and frame
-  generation left exactly as configured
+  are averaged into one PNG while the game keeps running; recommended with DLSS
+  denoising turned off
 - An indirect radiance cache and indirect light subsampling for the indirect
   lighting, both off by default
 - Xaero's Minimap waypoint markers handed the world matrix of the traced pass
@@ -135,7 +138,7 @@ render path, so Sodium brings no performance gain while both mods claim the same
 `LevelRenderer` entry point, the Vulkan device, and the Video Settings screen.
 Neither mod declares a conflict, so the loader will happily start a broken
 combination. Use separate profiles, or keep Sodium with Caustica's renderer
-switched off (`-Dcaustica.rt=false`), which leaves Caustica inert.
+switched off (`-Dcaustica.rt=false`, or F9 in-game), which leaves Caustica inert.
 
 ## Status
 
@@ -155,7 +158,7 @@ license terms. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## TODO List
 
-- [ ] Nether/End sky and weather
+- [x] Nether/End sky and weather
 - [x] Fog and clouds (this fork, ported from Caustica Horizon)
 - [ ] NRD denoising for non-NVIDIA GPUs
 - [x] FSR frame generation for non-NVIDIA GPUs (this fork)

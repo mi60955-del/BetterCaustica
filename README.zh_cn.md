@@ -13,7 +13,7 @@ BetterCaustica 是 [ComfyFluffy](https://github.com/ComfyFluffy) 的
 
 两者都处于早期阶段：请预期 bug、缺失的视觉效果，以及渲染器开发期间频繁的变动。
 
-![Caustica 光线追踪的 Minecraft 场景](docs/gallery/2026-11-28_13.48.18.png)
+![Caustica 光线追踪的 Minecraft 场景](docs/gallery/2026-11-28_13.48.18.jpg)
 
 ## 本分支新增内容
 
