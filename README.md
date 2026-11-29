@@ -16,17 +16,17 @@ changes while the renderer is being built.
 
 Maintained by island_i. On top of upstream Caustica:
 
-- Volumetric fog and a four-deck procedural cloud stack (low cumulus, towering
-  cumulus, altostratus and curl-warped cirrus), with heterogeneous volume noise,
-  weather-driven thickening, cloud out-scatter and volume quality presets
+- An ITRP-style cloud deck ported from Caustica Horizon: a cumulus layer marched
+  through a height profile, viewpoint-indexed edge erosion, Beer transmittance
+  toward the sun, rain-driven closure and one analytic ground shadow shared by
+  every direct-light site
 - Rain streaks drawn into the traced frame, with weather darkening, a surface
   that soaks while it rains and dries afterwards, and puddles on level ground
-- A water-body medium that absorbs per channel, with underwater sun shafts
-  running on its own scattering
+- A water-body medium that absorbs per channel and scatters its own light
 - Distant Horizons LOD: DH's far terrain meshed into the traced scene, so the
   horizon follows DH's render distance instead of the vanilla one
-- Sun shafts (clear-air god rays) independent of the volumetric fog, with
-  separate underwater beam controls (off by default to save frame time)
+- A patchy fog band ("sea of clouds") and a uniform height fog with a single
+  stochastic scatter point per segment, both lit by the live sky
 - Sharpening and lens flare post effects
 - Parallax styles (sharp/smooth) and parallax self-shadow for LabPBR height maps
 - DLSS-RR transparency and guide fixes, entity texture fixes and the
@@ -63,7 +63,7 @@ Upstream Caustica (this fork's builds are not published there):
 ## Features
 
 - Vulkan hardware path-traced world rendering
-- Volumetric fog, procedural volumetric clouds, a water-body medium and clear-air/underwater sun shafts
+- Cloud deck (marched volumetric), fog band and height fog, and a water-body medium
 - Rain streaks, weather darkening, surface wetness that soaks and dries, and puddles
 - Distant Horizons far terrain meshed into the traced scene as LOD geometry
 - Post effects: sharpening, lens flare, bloom strength and AgX tone controls
@@ -156,10 +156,14 @@ license terms. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 ## TODO List
 
 - [ ] Nether/End sky and weather
-- [x] Volumetric fog and clouds (this fork)
+- [x] Fog and clouds (this fork, ported from Caustica Horizon)
 - [ ] NRD denoising for non-NVIDIA GPUs
 - [x] FSR frame generation for non-NVIDIA GPUs (this fork)
 - [x] LOD (this fork)
 - [x] ReSTIR emitter resampling
 - [ ] ReSTIR temporal reservoir reuse (built and toggleable; so far it measures
       noisier than resampling from scratch, so its value is unproven)
+- [x] RTXDI direct lighting for the primary surface (this fork; opt-in via
+      `rtxdi.enabled`, initial + temporal + spatial ReSTIR DI from NVIDIA's
+      vendored RTXDI shader library; `rtxdi.samples` sets its emitter candidates
+      per pixel, drawn from the same light grid the built-in sampler uses)

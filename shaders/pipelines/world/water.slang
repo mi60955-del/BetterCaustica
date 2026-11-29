@@ -19,8 +19,9 @@ import world_core;
 // Four choices carry the look:
 //
 //  * Deep-water dispersion, omega = sqrt(g k), ties each wave's speed to its wavelength, so swell rolls
-//    while chop ripples instead of the whole surface sliding rigidly. The caller's wave clock is seconds,
-//    which is the unit that makes these periods come out like a real sea.
+//    while chop ripples instead of the whole surface sliding rigidly. The host advances an unwrapped clock
+//    in seconds and pushes each band's share of it already reduced modulo 2*pi, which is the unit that
+//    makes these periods come out like a real sea without letting the phase argument outgrow float32.
 //  * Band headings are rotated from one another by the golden angle, and each band is split into three
 //    headings spread a radian either side of its centre. One heading per band -- however well separated
 //    the bands are -- leaves a two-direction weave that the eye reads instantly as a repeating pattern;
@@ -34,6 +35,10 @@ import world_core;
 //    Neither a sum of pure tones nor a set of rotated tones is aperiodic on its own; the noise is what
 //    stops any patch of sea resembling another.
 //
+// The field is locked to the world, not to the renderer's rebased origin: the host folds the origin into
+// the pushed per-band data (a phase per heading, a clock phase, and a shift of the warp's noise lattice),
+// so a rebase moves neither a crest nor the warp, and the shader itself only ever sees small numbers.
+//
 // iterationT damps its normal perturbation toward zero as the surface turns edge-on to the camera. That
 // guard is not portable: a shading ray's direction is not the eye's, so scaling the normal by it would give
 // one surface a different normal per ray. The level-of-detail fade already discards what a grazing pixel
@@ -41,7 +46,7 @@ import world_core;
 
 public static const uint  WAVE_BANDS = 7;
 public static const uint  WAVE_PER_BAND = 3;
-public static const float WAVE_G = 9.81;              // m/s^2; sets every omega below
+public static const float WAVE_G = 9.81;              // m/s^2; with WAVE_SPEED it fixes each pushed clock phase
 public static const float WAVE_SLOPE = 0.055;         // gradient amplitude per band, dimensionless
 public static const float WAVE_SPEED = 0.8;           // clock rate applied to the caller's wave seconds
 public static const float WAVE_WARP = 4.0;            // radians of phase the noise may add
@@ -50,7 +55,8 @@ public static const float WAVE_INV_SQRT_PER_BAND = 0.5773503;   // 1/sqrt(3): sp
 public static const float WAVE_RELIEF_CAP = 0.25;     // blocks of lateral travel, whatever the angle
 
 // Wavelength of each band, in blocks. Every other number is derived from this so it cannot drift:
-// k = 2pi/lambda, omega = sqrt(g k), height amplitude = slope / k.
+// k = 2pi/lambda, omega = sqrt(g k), height amplitude = slope / k. The host derives each band's pushed
+// clock phase from the same table, so this array is its only source too.
 //
 // The spectrum has to reach far enough up to be seen at the horizon. The level-of-detail fade discards a
 // band once its wavelength no longer fits in the pixel footprint, so wherever the sea ends, only the
@@ -99,6 +105,18 @@ public float waterWaveLodWeight(float wavelength, float footprint) {
     return 1.0 - smoothstep(0.25, 0.5, cyclesPerPixel);
 }
 
+// The projected size of one pixel on a horizontal surface is the ray cone's width divided by the cosine
+// between the ray and the surface normal. That division has to keep reporting the grazing stretch: a
+// floor at 0.2 caps it at 5x, which leaves the far sea at full amplitude while several wavelengths fall
+// inside a pixel, and the unresolved short bands are exactly the noise this LOD fade exists to remove.
+// The floor here only keeps the exact horizon finite; the footprint may still grow 64x before it
+// saturates.
+public static const float WATER_FOOTPRINT_MIN_COS = 1.0 / 64.0;
+
+public float waterProjectedFootprint(float coneWidth, float3 rayDir, float3 normal) {
+    return max(coneWidth, 0.0) / max(abs(dot(-rayDir, normal)), WATER_FOOTPRINT_MIN_COS);
+}
+
 /**
  * How much of its Fresnel reflection a surface keeps. Only water is damped; every other dielectric
  * returns the Fresnel value untouched.
@@ -130,13 +148,17 @@ static float waveCell(int2 cell, uint channel) {
  * The weights are the quintic 6f^5 - 15f^4 + 10f^3, whose derivative vanishes at both cell edges, so the
  * noise is C1 and its gradient is continuous across cells. That is the whole reason it can be used where
  * the old height lattice was not: it bends a crest without drawing a crease into the slope.
+ *
+ * `cellOffset` shifts the lattice by an integer number of cells. The cell hash is not periodic, so a
+ * fractional shift of `coord` alone would slide the warp off its lattice; the host measures that shift in
+ * whole cells and passes the integer part here, which relocates the sampled pattern exactly.
  */
-static void waveNoise(float2 coord, uint channel, out float value, out float2 grad) {
+static void waveNoise(float2 coord, uint channel, int2 cellOffset, out float value, out float2 grad) {
     float2 i0 = floor(coord);
     float2 f = coord - i0;
     float2 w = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
     float2 dw = 30.0 * f * f * (f - 1.0) * (f - 1.0);
-    int2 c = int2(i0);
+    int2 c = int2(i0) + cellOffset;
     float v00 = waveCell(c, channel);
     float v10 = waveCell(c + int2(1, 0), channel);
     float v01 = waveCell(c + int2(0, 1), channel);
@@ -149,21 +171,27 @@ static void waveNoise(float2 coord, uint channel, out float value, out float2 gr
 /**
  * Height and exact slope of the whole field at one world position, in one walk.
  *
- * `worldXZ` must already carry the pushed water anchor, and `surfaceY` is the face's own height, folded
- * into the horizontal domain so two bodies of water at different levels show different crests instead of
- * the same pattern stacked. `footprint` is the world size of the shading sample; bands that no longer fit
- * inside it are faded out.
+ * `worldXZ` and `surfaceY` are the rebased hit position (world minus the terrain rebase origin), and
+ * `surfaceY` is also folded into the horizontal domain, so two bodies of water at different levels show
+ * different crests instead of the same pattern stacked. `footprint` is the world size of the shading
+ * sample; bands that no longer fit inside it are faded out. `previousFrame` selects the clock phase the
+ * host pushed for the previous trace instead of this frame's.
+ *
+ * The field belongs to the world rather than to the rebase origin, and the origin is not carried here:
+ * the host folds it into each band's pushed data -- a phase per heading, a clock phase, and a shift of
+ * the warp's noise lattice -- so the walk below only ever sees small local numbers. That shifting is why
+ * an origin change moves neither a crest nor the warp.
  *
  * A wave in band b at heading offset j has
- *     psi = k (d . q) - omega t + phase + W N(q / (lambda C) + off)
- * so    grad psi = k d + (W / (lambda C)) grad N
- * and the warp's gradient is the only reason the second term is not zero: crests curve, and the slope
- * stays closed-form.
+ *     psi = k (d . q) + clock + anchor + phi + W N(q / (lambda C) + off + frac)
+ * where `clock` is the pushed -omega t (already reduced), `anchor` is the pushed k d . O for this heading,
+ * `phi` is the band's authored phase offset and O is the rebase origin, so everything left to compute here
+ * is local: grad psi = k d + (W / (lambda C)) grad N. The warp's gradient is the only reason the second
+ * term is not zero: crests curve, and the slope stays closed-form.
  */
-static void waveField(float2 worldXZ, float surfaceY, float t, float footprint,
+static void waveField(float2 worldXZ, float surfaceY, float footprint, bool previousFrame,
                       out float height, out float2 grad) {
     float3 controls = waterWaveControls();
-    float clock = t * WAVE_SPEED * controls.z;
     float2 q = worldXZ - surfaceY;
     height = 0.0;
     grad = float2(0.0, 0.0);
@@ -172,11 +200,14 @@ static void waveField(float2 worldXZ, float surfaceY, float t, float footprint,
         float lod = waterWaveLodWeight(lambda, footprint);
         if (lod <= 0.0) continue;
         float k = 2.0 * PI / lambda;
-        float omega = sqrt(WAVE_G * k);
         float cell = lambda * WAVE_WARP_CELLS;
+        float4 phase = worldPush.wavePhase[b];
+        float4 previous = worldPush.wavePrevious[b];
+        float clock = previousFrame ? previous.x : phase.w;
         float wv;
         float2 wg;
-        waveNoise(q / cell + WAVE_BAND_WARP_DIR[b] * (3.7 * float(b)), b + 1u, wv, wg);
+        waveNoise(q / cell + WAVE_BAND_WARP_DIR[b] * (3.7 * float(b)) + previous.yz, b + 1u,
+                  worldPush.waveCellOffset[b].xy, wv, wg);
         float warp = WAVE_WARP * wv;
         float2 gwarp = (WAVE_WARP / cell) * wg;
         float amp = WAVE_SLOPE / k * WAVE_INV_SQRT_PER_BAND * lod;
@@ -184,7 +215,8 @@ static void waveField(float2 worldXZ, float surfaceY, float t, float footprint,
             float2 cs = WAVE_HEADING_ROT[j];
             float2 d = float2(cs.x * WAVE_BAND_DIR[b].x - cs.y * WAVE_BAND_DIR[b].y,
                               cs.y * WAVE_BAND_DIR[b].x + cs.x * WAVE_BAND_DIR[b].y);
-            float psi = k * dot(q, d) - omega * clock
+            float anchor = j == 0u ? phase.x : (j == 1u ? phase.y : phase.z);
+            float psi = k * dot(q, d) + clock + anchor
                       + WAVE_PHASE[b * WAVE_PER_BAND + j] + warp;
             height += amp * sin(psi);
             grad += amp * cos(psi) * (k * d + gwarp);
@@ -193,18 +225,18 @@ static void waveField(float2 worldXZ, float surfaceY, float t, float footprint,
 }
 
 /** Field height in blocks above the flat surface. See waveField. */
-public float waterWaveHeight(float2 worldXZ, float surfaceY, float t, float footprint) {
+public float waterWaveHeight(float2 worldXZ, float surfaceY, float footprint) {
     float height;
     float2 grad;
-    waveField(worldXZ, surfaceY, t, footprint, height, grad);
+    waveField(worldXZ, surfaceY, footprint, false, height, grad);
     return height;
 }
 
 /** Field slope, dimensionless. See waveField. Callers scale it by the height control. */
-public float2 waterWaveTilt(float2 worldXZ, float surfaceY, float t, float footprint) {
+public float2 waterWaveTilt(float2 worldXZ, float surfaceY, float footprint) {
     float height;
     float2 grad;
-    waveField(worldXZ, surfaceY, t, footprint, height, grad);
+    waveField(worldXZ, surfaceY, footprint, false, height, grad);
     return grad;
 }
 
@@ -215,9 +247,9 @@ public float2 waterWaveTilt(float2 worldXZ, float surfaceY, float t, float footp
  * correct parallax, but at grazing angles it divides toward infinity and drags the whole field sideways
  * along the view ray, which shears it into radial streaks. Capped, it stays a crest hint at every angle.
  */
-public static float2 waterWaveRelief(float2 worldXZ, float surfaceY, float3 rayDir, float t,
+public static float2 waterWaveRelief(float2 worldXZ, float surfaceY, float3 rayDir,
                                      float footprint) {
-    float h = waterWaveHeight(worldXZ, surfaceY, t, footprint);
+    float h = waterWaveHeight(worldXZ, surfaceY, footprint);
     // Scaled with the height control so a flattened surface also stops travelling sideways: relief is a
     // consequence of the crests existing, not an independent knob.
     float travel = clamp(h * waterWaveControls().x / max(-rayDir.y, 0.25),
@@ -258,26 +290,33 @@ public float3 waterReflectedDir(float3 rd, float3 n, float3 faceNormal) {
  * their flat geometric normal: the field is defined over the horizontal plane, and a vertical sheet of
  * water reads as flat in the reference too.
  *
- * `worldPos` is a world-stable position (rebased hit XZ plus the pushed anchor, with the face's own Y),
+ * `worldPos` is the rebased hit position, which the pushed phases turn back into the world-locked field,
  * and `rayDir` is the direction the shading ray arrived travelling, which the relief offset needs.
  * `nGeo` is already oriented toward the viewer, so the down-viewed underside (n.y < 0) takes the mirrored
  * slope.
  */
-public float3 applyWaterWaves(float3 nGeo, float3 worldPos, float3 rayDir, float t, float footprint) {
+public float3 applyWaterWaves(float3 nGeo, float3 worldPos, float3 rayDir, float footprint) {
     if (abs(nGeo.y) < 0.5) return nGeo;
     float3 controls = waterWaveControls();
-    float2 domain = waterWaveRelief(worldPos.xz, worldPos.y, rayDir, t, footprint);
-    float2 tilt = waterWaveTilt(domain, worldPos.y, t, footprint) * controls.x;
+    float2 domain = waterWaveRelief(worldPos.xz, worldPos.y, rayDir, footprint);
+    float2 tilt = waterWaveTilt(domain, worldPos.y, footprint) * controls.x;
     float3 up = normalize(float3(-tilt.x, 1.0, -tilt.y));
     return nGeo.y >= 0.0 ? up : -up;
 }
 
 // Evaluate the current tilt and the previous frame's. Both are the exact gradient of the same expression
-// and differ only in the clock, so the reprojected normal is the crest that was actually there.
-public void waterWaveGradTemporal(float2 worldXZ, float surfaceY, float currentT, float previousT,
-                                  float footprint, out float2 currentGrad, out float2 previousGrad) {
-    currentGrad = waterWaveTilt(worldXZ, surfaceY, currentT, footprint) * waterWaveControls().x;
-    previousGrad = waterWaveTilt(worldXZ, surfaceY, previousT, footprint) * waterWaveControls().x;
+// and differ only in the clock phase the host pushed, so the reprojected normal is the crest that was
+// actually there.
+public void waterWaveGradTemporal(float2 worldXZ, float surfaceY, float footprint,
+                                  out float2 currentGrad, out float2 previousGrad) {
+    float height;
+    float2 current;
+    float2 previous;
+    waveField(worldXZ, surfaceY, footprint, false, height, current);
+    waveField(worldXZ, surfaceY, footprint, true, height, previous);
+    float scale = waterWaveControls().x;
+    currentGrad = current * scale;
+    previousGrad = previous * scale;
 }
 
 // ---- Water caustics. Sunlight refracting through the waved surface converges/diverges before it
@@ -294,10 +333,10 @@ public static const float CAUSTIC_MAX = 6.0;  // focusing clamp: keeps fold-line
 
 // Horizontal landing offset of a refracted sun ray entering the surface at world-stable xz, intersected
 // with the receiver plane h metres below. inc = sunlight travel direction (downward, unit).
-public float2 causticLanding(float2 xz, float surfaceY, float t, float3 inc, float h) {
+public float2 causticLanding(float2 xz, float surfaceY, float3 inc, float h) {
     // footprint 0: the pattern is evaluated per receiver sample, not per screen pixel, so it must not be
     // faded by how large the pixel happens to be.
-    float2 tilt = waterWaveTilt(xz, surfaceY, t, 0.0) * waterWaveControls().x;
+    float2 tilt = waterWaveTilt(xz, surfaceY, 0.0) * waterWaveControls().x;
     float3 nw = normalize(float3(-tilt.x, 1.0, -tilt.y));
     float3 rdw = refract(inc, nw, 1.0 / WATER_IOR); // air->water: never TIR
     return xz + rdw.xz * (h / max(-rdw.y, 0.05));
@@ -309,14 +348,14 @@ public float waterCaustic(float3 exitPos, float3 lightDir, float waterDist) {
     float fade = smoothstep(0.06, 0.18, lightDir.y);
     if (fade <= 0.0) return 1.0;
     float h = max(waterDist * lightDir.y, 0.05); // vertical depth of the receiver below the exit point
-    float t = worldPush.waterParams.w;
     float3 inc = -lightDir;
-    float2 base = exitPos.xz + worldPush.waterAnchor.xy;  // world-stable wave domain (same as applyWaterWaves)
-    // The exit point is on the surface itself, and height is not rebased, so it feeds the domain directly.
+    // The exit point is the same rebased position the surface normal was built from, so it feeds the
+    // domain directly and the caustic pattern stays in step with the ripples that produced it.
+    float2 base = exitPos.xz;
     float surfaceY = exitPos.y;
-    float2 p0 = causticLanding(base, surfaceY, t, inc, h);
-    float2 px = causticLanding(base + float2(CAUSTIC_EPS, 0.0), surfaceY, t, inc, h);
-    float2 pz = causticLanding(base + float2(0.0, CAUSTIC_EPS), surfaceY, t, inc, h);
+    float2 p0 = causticLanding(base, surfaceY, inc, h);
+    float2 px = causticLanding(base + float2(CAUSTIC_EPS, 0.0), surfaceY, inc, h);
+    float2 pz = causticLanding(base + float2(0.0, CAUSTIC_EPS), surfaceY, inc, h);
     float det = abs((px.x - p0.x) * (pz.y - p0.y) - (px.y - p0.y) * (pz.x - p0.x));
     // Flat water => all landings displace identically => det = eps^2 => focus = 1 (energy-neutral); the
     // clamp bounds the fold-line spikes whose energy the surrounding darkening already paid for.

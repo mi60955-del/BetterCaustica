@@ -1,5 +1,153 @@
 # Changelog
 
+## 0.1.4 — 2026-11-29
+
+### Added
+
+- **Rain fog switch.** The weather's own haze has its own **Rain Fog** toggle on the Volumetrics
+  page, independent of the height fog: it controls the rain's aerial perspective and the rain's
+  thickening of the uniform fog together. The existing dial is now **Rain Fog Strength** and is
+  greyed out while the switch is off.
+
+- **Foliage sway.** Grass, flowers, crops, sugar cane, vines and leaves bend in the wind now.
+  A thin upright plant leans from its base, its tip moving by **Sway Strength** (a percentage of
+  a quarter block), leaves move together as a canopy at the full amount so the branches do not
+  pull apart between blocks, and faster ripples ride on the **Sway Period** swing. Foliage moves
+  inside **Sway Radius** of the camera and is the static geometry it was meshed as past it,
+  because every section inside the radius rebuilds the acceleration structure its cutout
+  triangles are traced from each frame: this is the one foliage option that costs frame time.
+  On by default at 40% strength, a 4-second period and a 24-block radius.
+
+- **Still-render clamps.** Three Cycles knobs for fireflies, on the Ray Tracing page.
+  **Clamp Direct** bounds what direct light may add at the surface the camera ray hits to three
+  times its value with the hue left alone, and **Clamp Indirect** applies the same bound to every
+  later bounce, the sky and glowing blocks included — the one that clears fireflies out of a
+  still render. **Filter Glossy** widens every glossy lobe a path meets after an unlikely bounce,
+  so the rare bright sample spreads over the reflection instead of sitting on one pixel.
+  Defaults follow Cycles: direct off, indirect 10, glossy 1. They remove real glints above the
+  limit along with the fireflies, so they are for the still render rather than for play.
+
+- **RTXDI direct light.** Where the jar was built with NVIDIA's RTXDI shader library,
+  **RTXDI Direct Light** resamples the direct light on the visible surface with RTXDI's ReSTIR
+  DI instead of the built-in bounce-0 emitter sampler. The reservoirs keep RTXDI's own history
+  encoding and reproject through the previous frame; the resample runs in its own raygen after
+  the indirect trace and before the composite, and its spatial pass is a second dispatch, so the
+  direct light converges faster and holds up under motion. **RTXDI Light Candidates** (12 by
+  default) sets the emitter samples per pixel, drawn from the same light grid the built-in
+  sampler uses. The library is NVIDIA-proprietary and is not committed, so a build without it
+  keeps the built-in estimator silently, and the switch applies on the next frame.
+
+- **Adaptive emitter distribution.** **Adaptive Emitter Distribution** (NEE-AT) replaces the
+  sampler's two static distributions with a pair a compute pass rebuilds every frame: a global
+  one blending emitted power with the lights the previous frame's samples actually reached, and
+  one per 8×8 screen tile built from that tile's kept samples, reprojected through motion
+  vectors and rejected where the depth does not match. **Tile-Local Distribution** keeps the
+  per-tile draw on, and **Feedback Weight** sets how far the pair follows last frame rather than
+  the power prior. Only which candidate is drawn changes and the estimator still weights by the
+  reported pdf, so the direct light gets cleaner for the same candidate count. It needs
+  **Emitter Light Samples** above 0 and turns RTXDI direct light off while it runs.
+
+- **Temporal emitter reuse.** **Temporal Emitter Reuse** folds this frame's emitter candidate
+  into the choice the pixel made last frame instead of re-picking from scratch, and
+  **Emitter Reuse History Length** caps how many effective samples may accumulate. It is off by
+  default: a longer history converges the brightness but freezes which emitter lights the pixel.
+  **Simple Temporal Reuse** swaps the full merge for a merge of the pixel's own previous choice
+  only, stopping at 8 samples, so the two can be compared at one spot.
+
+- **Cheaper emitter sampling.** **Tiered Emitter Sampling** draws the full candidate count on
+  the first shaded surface, a quarter on later ones, stops resampling after the second shaded
+  surface and skips surfaces whose light cell holds no emitter; **Emitter Sample Backup Ray**
+  keeps a second independently chosen emitter sample per pixel and traces it only when the first
+  comes back fully hidden. Both are off by default and each trades some noise in one direction
+  for rays in another.
+
+### Changed
+
+- **Distant Horizons LOD, rebuilt on DH's own geometry.** The far field is no longer a heightfield
+  rebuilt from DH's columns: DH's finished section quads are captured on its build thread and traced
+  as their own axis-aligned rectangles, one 32-byte record per quad that serves as both the
+  acceleration-structure input and the hit shader's data. Caves, overhangs, tree canopies and the
+  water surface at 8/9 of a block therefore survive into the far field, and a LOD section's interior
+  stays open because the intersection shader intersects the face's plane instead of the box's volume.
+  Each section is one procedural hit group beside the terrain and entity records, so LOD faces shade
+  through the same integrator, shadows, reflection and fog as the traced world. DH's own block-ratio
+  atlas and per-tile physical material table are used, so far faces carry their block's texture,
+  roughness and emission instead of one average colour, and a column-coverage grid rejects the LOD
+  faces that stand where the traced terrain already publishes ground. Residency is budgeted against
+  the driver's free heap (a fixed 768 MiB), with nearest-first admission and parent/child handoff, so
+  an 8 GB card does not page. **LOD fetch budget** is gone with the column reads it paid for;
+  **LOD block textures** replaces it. **LOD max distance** now stops admitting sections past that
+  distance instead of sizing a ring, and **LOD emissive light** drops the per-face block-light and
+  material-class glow.
+
+- **Snow.** Falling snow is drawn now. The drop field was rain-only: its gate asked the camera's
+  biome for liquid precipitation, so a snowy biome failed it and the air stayed empty however hard
+  it was snowing, with vanilla's own weather cancelled underneath. The same field now hangs a flake
+  on each drop instead of a streak: a billboard facing the eye rather than a line along the fall,
+  drifting on its own slow swirl, falling at a walking pace, and lit harder, because a flake is a
+  solid scatterer where a falling drop is a thin shell. **Rain Streaks** is now **Falling Weather**
+  and covers both, and snow has five dials of its own beside the rain's — flake size, count, fall
+  speed, swirl and brightness — because a flake is a body rather than a smear and none of the rain's
+  shape dials describe it.
+
+- **Clouds and fog, ported from Caustica Horizon.** The air is now Horizon's ITRP-style volume
+  stack, moved over whole rather than re-tuned: a marched cumulus deck with a height profile,
+  view-dependent edge erosion, Beer transmittance toward the sun and a multiple-scattering
+  approximation, one analytic ground shadow shared by every direct-light site, a uniform height fog
+  whose single scatter point is drawn from a truncated exponential, and a patchy "sea of clouds"
+  band marched in 12 exponentially spaced steps. Cloud lighting is written in Horizon's reference
+  units and converted per frame by the ratio of the two zenith skies, so a cloud is tied to the sky
+  it sits in rather than to either model's absolute level. The deck's noise is generated at device
+  bring-up (64³ shape + 32³ detail), so nothing is shipped as an asset. **Cloud Mode** is now Off or
+  the marched deck; the two 2.5D planar modes are gone.
+
+- **Defaults.** The path stops at 4 bounces instead of 8, which is enough for the indirect light
+  the denoiser averages over and pulls back what the last bounces cost in a still render.
+  **Distant Horizons LOD** is on by default for new installs, now that it traces DH's own
+  geometry with its textures; without DH it does nothing. Clouds and fog still ship off.
+
+- **Mode-aware settings.** Rows a switch does not feed are greyed out instead of staying live: every
+  deck dial while the deck is off, and each fog dial under the switch that feeds it. The same keys
+  are written either way, so an existing config reads back exactly as before.
+
+### Performance
+
+- **Fused Trace.** **Fused Trace** runs the camera pass and the bounce loop in one dispatch
+  instead of two, saving the dispatch, its execution barrier and the continuation queue round
+  trip. Frames that use temporal emitter reuse or indirect light subsampling stay on the
+  two-pass pipeline. Takes effect on the next frame, no restart.
+
+### Fixed
+
+- **The ripple pattern no longer jumps.** The wave field was anchored to the terrain rebase origin
+  reduced modulo 4096 blocks, so crossing that boundary slid the whole pattern by a whole number of
+  blocks, the vertical rebase moved it again on its own, and the wave clock wrapped every hour of
+  play. The field now belongs to the world instead of to the renderer's origin: the host folds the
+  origin into each band's pushed phase, clock phase and warp-lattice shift in double precision, so a
+  rebase and a world wrap both move neither a crest nor the warp, and the clock no longer wraps.
+
+- **The far sea no longer shimmers.** The pixel footprint the wave bands fade against was floored at
+  0.2 of the cosine to the surface, which under-reported the grazing stretch by up to 60x: every band
+  stayed at full amplitude where a pixel spans several wavelengths, and the horizon turned into
+  aliased noise. The floor is now 1/64, so the true 1/cos stretch applies and the short bands retire
+  where a pixel really does span them.
+
+### Removed
+
+- The previous volume stack: the four-deck procedural cloud layer with its out-scatter, the
+  analytic and marched height fog, the world-border haze, and the clear-air and underwater sun
+  shafts. Their settings are gone too (`volume.fog-day-decay`, `volume.fog-march*`,
+  `volume.fog-noise`, `volume.fog-jitter`, `volume.fog-wind-*`, `volume.fog-shadow-floor`,
+  `volume.boundary-fog*`, `volume.shafts*`, `volume.cloud-patchiness`, `volume.cloud-altitude`,
+  `volume.cloud-thickness`, `volume.cloud-fade-distance`, `volume.cloud-volumetric`,
+  `volume.cloud-steps`, `volume.cloud-light-steps`, `volume.cloud-detail`, `volume.cloud-flow`,
+  `volume.cloud-out-scatter`, `volume.cloud-shadow-steps`, `volume.cloud-wind-*`,
+  `volume.cloud-rain-boost`). The two 2.5D planar deck modes and their dials are gone as well
+  (`volume.cloud-coverage`, `volume.cloud-density`, `volume.cloud-size`, `volume.cloud-height`,
+  `volume.cloud-bottom`, `volume.cloud-brightness`, `volume.cloud-sunlight`, `volume.cloud-edge`,
+  `volume.cloud-cirrus`), leaving the marched deck as the only cloud renderer. The water body's own
+  in-scatter and the render-edge fade stay.
+
 ## 0.1.3 — 2026-11-18
 
 ### Added

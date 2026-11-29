@@ -20,7 +20,7 @@ final class RtLightHierarchyTest {
         RtLightHierarchy.Data data = RtLightHierarchy.build(List.of(
                 new RtLightHierarchy.SectionInput(5, 4, 2, 1, other),
                 new RtLightHierarchy.SectionInput(2, 1, 0, 0, strongAndWeak)
-        ), RtLightHierarchy.LightSpans.EMPTY, 16, 0, 0, () -> false);
+        ), RtLightHierarchy.LightSpans.EMPTY, 16, 0, 0, true, () -> false);
 
         assertEquals(3, data.lightCount());
         assertEquals(0, data.sectionFirstLights()[2]);
@@ -138,20 +138,20 @@ final class RtLightHierarchyTest {
 
         assertThrows(CancellationException.class,
                 () -> RtLightHierarchy.build(sections, RtLightHierarchy.LightSpans.EMPTY,
-                        0, 0, 0, () -> true));
+                        0, 0, 0, true, () -> true));
     }
 
     private static RtLightHierarchy.Data build(List<RtLightHierarchy.SectionInput> sections,
                                                int rebaseX, int rebaseY, int rebaseZ) {
         return RtLightHierarchy.build(sections, RtLightHierarchy.LightSpans.EMPTY,
-                rebaseX, rebaseY, rebaseZ, () -> false);
+                rebaseX, rebaseY, rebaseZ, true, () -> false);
     }
 
     private static RtLightHierarchy.Data build(List<RtLightHierarchy.SectionInput> sections,
                                                RtLightHierarchy.Data previousGeneration,
                                                int rebaseX, int rebaseY, int rebaseZ) {
         return RtLightHierarchy.build(sections, previousGeneration.spans(),
-                rebaseX, rebaseY, rebaseZ, () -> false);
+                rebaseX, rebaseY, rebaseZ, true, () -> false);
     }
 
     /**

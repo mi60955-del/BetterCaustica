@@ -42,7 +42,7 @@ final class RtLightHierarchy {
     }
 
     static Data build(List<SectionInput> sections, LightSpans previous,
-                      int rebaseX, int rebaseY, int rebaseZ,
+                      int rebaseX, int rebaseY, int rebaseZ, boolean buildAliases,
                       BooleanSupplier cancelled) {
         List<SectionInput> orderedSections = orderedSections(sections, cancelled);
         int sectionCapacity = 0;
@@ -137,20 +137,32 @@ final class RtLightHierarchy {
             }
         }
 
-        AliasData globalAliases = buildAlias(powers, 0, totalLights, cancelled);
-        int[] localAliasIndices = new int[totalLights];
-        float[] localAliasAccept = new float[totalLights];
-        AliasScratch localScratch = new AliasScratch(maxSectionLights);
-        for (int slot = 0; slot < sectionCapacity; slot++) {
-            if ((slot & 255) == 0) checkCancelled(cancelled);
-            int count = sectionLightCounts[slot];
-            if (count == 0) continue;
-            int first = sectionFirstLights[slot];
-            if (count > 0xffff) {
-                throw new IllegalStateException("Section light count exceeds Span16 capacity: " + count);
+        // NEE-AT replaces both static distributions for the whole path, not just the visible surface, so
+        // a generation built while it owns direct lighting carries no alias tables at all: the shader
+        // never converges to them (its sampling context is the baked distribution), and building Vose
+        // tables per light and per section is the largest CPU term of this method.
+        AliasData globalAliases;
+        AliasData localAliases;
+        if (buildAliases) {
+            globalAliases = buildAlias(powers, 0, totalLights, cancelled);
+            int[] localAliasIndices = new int[totalLights];
+            float[] localAliasAccept = new float[totalLights];
+            AliasScratch localScratch = new AliasScratch(maxSectionLights);
+            for (int slot = 0; slot < sectionCapacity; slot++) {
+                if ((slot & 255) == 0) checkCancelled(cancelled);
+                int count = sectionLightCounts[slot];
+                if (count == 0) continue;
+                int first = sectionFirstLights[slot];
+                if (count > 0xffff) {
+                    throw new IllegalStateException("Section light count exceeds Span16 capacity: " + count);
+                }
+                buildAliasInto(powers, first, count, localAliasIndices, localAliasAccept,
+                        first, localScratch, cancelled);
             }
-            buildAliasInto(powers, first, count, localAliasIndices, localAliasAccept,
-                    first, localScratch, cancelled);
+            localAliases = new AliasData(localAliasIndices, localAliasAccept);
+        } else {
+            globalAliases = new AliasData(new int[0], new float[0]);
+            localAliases = new AliasData(new int[0], new float[0]);
         }
 
         RtLightGrid.Data grid = totalLights > 0
@@ -182,7 +194,7 @@ final class RtLightHierarchy {
                 totalLights);
         return new Data(packedLights, globalAliases,
                 sectionFirstLights, sectionLightCounts,
-                new AliasData(localAliasIndices, localAliasAccept), grid, totalLights,
+                localAliases, grid, totalLights,
                 globalPower > 0.0 ? (float) (1.0 / globalPower) : 0.0f,
                 rebaseX, rebaseY, rebaseZ, current,
                 translateIndices(previous, current, cancelled));

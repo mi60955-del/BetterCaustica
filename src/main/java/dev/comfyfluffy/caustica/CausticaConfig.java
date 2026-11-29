@@ -77,8 +77,25 @@ public final class CausticaConfig {
     public static synchronized void save() {
         ensureRegistered();
         writeComments();
+        int failed = 0;
         for (RuntimeSetting<?> setting : SETTINGS) {
-            setting.writeToFile(FILE);
+            try {
+                setting.writeToFile(FILE);
+            } catch (RuntimeException e) {
+                // A path that lands under another setting's LEAF — say "volume.fog" being a boolean
+                // while "volume.fog-layer-sun" claims to be a table under it — makes NightConfig
+                // refuse the write. Letting that escape would abort the save out of whichever screen
+                // triggered it, and an exception thrown inside Screen.removed leaves the stack stuck:
+                // the settings page then cannot be closed at all. One bad path must not cost every
+                // other setting, so report it and keep going.
+                failed++;
+                LOGGER.error("Could not write setting '{}' to {}: {}", setting.tomlPath(), CONFIG_PATH,
+                        e.toString());
+            }
+        }
+        if (failed > 0) {
+            LOGGER.error("{} setting(s) were not written to {}; the file keeps their previous values",
+                    failed, CONFIG_PATH);
         }
         FILE.save();
     }
@@ -87,16 +104,30 @@ public final class CausticaConfig {
         FILE.setComment("enabled",
                 " BetterCaustica ray-tracing settings. A matching -Dcaustica.* system property overrides a value here.");
         FILE.setComment("volume",
-                " Volumetric media in the air around the terrain. fog enables the analytic height fog;\n"
-                        + " fog-density is extinction at the base in 1/block, fog-height the e-folding\n"
-                        + " altitude, fog-base-y the absolute world height where the constant-density region\n"
-                        + " ends. fog-anisotropy forward-scatters sunlight into beams, fog-albedo is the\n"
-                        + " single-scatter albedo, fog-ambient the sky-light term's weight, and fog-shadow\n"
-                        + " gates the per-pixel sun shadow ray. shafts adds the sun shafts and cloud the\n"
-                        + " four-deck cloud stack; quality is the preset that writes both sets of switches.\n"
-                        + " Fog, shafts and clouds all ship off.");
+                " Clouds and air fog. quality is the preset that writes cloud-mode, cloud-vol-quality\n"
+                        + " and fog; the individual keys stay the truth afterwards.\n"
+                        + " fog enables the uniform height fog, fog-base scales its sea-level density,\n"
+                        + " fog-height the e-folding altitude, rain-fog the weather's own haze and\n"
+                        + " fog-rain how strongly it hazes the view, fog-haze the far sky haze and fog-sun\n"
+                        + " the sun's in-scatter. fog-layer is the strength of the patchy band between\n"
+                        + " fog-layer-bottom and fog-layer-top, with its own falloff, coverage, sky light,\n"
+                        + " sunlight, absorption and veil.\n"
+                        + " cloud-mode runs the marched cumulus deck: 0 off, 1 on. cloud-speed sets how\n"
+                        + " fast it drifts and evolves, cloud-rain how strongly weather closes it;\n"
+                        + " cloud-vol-* are the deck's own numbers.\n"
+                        + " cloud-shadow lets the deck shadow the sun; edge-fade dissolves the render\n"
+                        + " edge toward the sky. Clouds and fog ship off, so a fresh config traces a\n"
+                        + " clear sky; every number below is the value a frame uses once either is on.");
         FILE.setComment("terrain",
                 " Controls terrain loading. Higher limits can load terrain faster but use more CPU and GPU time.");
+        FILE.setComment("foliage",
+                " Wind sway for ray-traced foliage inside foliage.sway-radius blocks of the camera: thin\n"
+                        + " upright plants (grass, flowers, crops, vines) bend with the wind, and leaf blocks\n"
+                        + " from the minecraft:leaves tag move as a canopy, instead of standing still. Foliage\n"
+                        + " is traced from its own acceleration structure because its vertices move;\n"
+                        + " sway-strength is the tip throw in percent of a quarter block, sway-period the seconds\n"
+                        + " one swing takes, and sway-radius trades frame time for the area that moves. Off\n"
+                        + " leaves every section's foliage as the static geometry it was meshed as.");
         FILE.setComment("frame-generation",
                 " Presents each rendered frame plus extra generated frames, so a 40 fps render shows as 80.\n"
                         + " backend picks who generates them: dlss is NVIDIA's (needs supported hardware),\n"
@@ -610,7 +641,39 @@ public final class CausticaConfig {
             public static final IntSetting DEBUG_VIEW = intValue("caustica.rt.debugView", "composite.debug-view", 0);
             public static final IntSetting SPP = intAtLeast("caustica.rt.spp", "composite.spp", 1, 1);
             public static final IntSetting MAX_BOUNCES =
-                    clampedInt("caustica.rt.maxBounces", "composite.max-bounces", 8, 2, 8);
+                    clampedInt("caustica.rt.maxBounces", "composite.max-bounces", 4, 2, 8);
+            /**
+             * Clamp Direct — Cycles' Sample Clamp, applied to the one contribution the path adds at its
+             * first shaded vertex. A contribution whose channel sum exceeds three times the dial is
+             * scaled down to that sum, so the clamp can only lower a sample and never shifts its hue.
+             *
+             * <p>The unit is the pre-exposed image the still accumulator sums, i.e. the frame's own key
+             * level, not absolute radiance: one number then means the same thing in a cave and at noon.
+             * 0 disables it, which is Cycles' own default here. On: the clamp removes the isolated
+             * specular glints a one-sample estimator turns into dots, at the price of darkening every
+             * glossy highlight brighter than it.
+             */
+            public static final FloatSetting CLAMP_DIRECT =
+                    clampedFloat("caustica.rt.clampDirect", "composite.clamp-direct", 0.0f, 0.0f, 50.0f);
+            /**
+             * Clamp Indirect — the same clamp for every contribution past the first shaded
+             * vertex, including the sky and the emission a deeper ray lands on. 10 is Cycles' value,
+             * and it is the default here too: the deeper contributions are what a single sample turns
+             * into a firefly, and a frame has no reconstructor that would hide one. Direct stays off,
+             * so the first vertex keeps its specular glints. 0 disables the clamp on either dial.
+             */
+            public static final FloatSetting CLAMP_INDIRECT =
+                    clampedFloat("caustica.rt.clampIndirect", "composite.clamp-indirect", 10.0f, 0.0f, 50.0f);
+            /**
+             * Filter Glossy — Cycles' blur of the glossy lobes a path meets after taking an unlikely
+             * sampling decision. A path whose rarest bounce so far had probability p widens every glossy
+             * lobe it reaches to the GGX alpha sqrt(1 - p / dial) / 2, so the sample that would have
+             * landed on one texel spreads over the lobe instead. 1 is Cycles' default and visibly
+             * softens reflections behind a diffuse or a glass bounce; 0 disables it and leaves every
+             * authored roughness alone.
+             */
+            public static final FloatSetting FILTER_GLOSSY =
+                    clampedFloat("caustica.rt.filterGlossy", "composite.filter-glossy", 1.0f, 0.0f, 4.0f);
             /**
              * Path-continuation Russian roulette in the indirect pass. Off forces every path to the
              * bounce cap: an unbiased (noisier, slower) estimator meant for A/B comparisons of
@@ -618,6 +681,15 @@ public final class CausticaConfig {
              */
             public static final BooleanSetting RR_ENABLED =
                     bool("caustica.rt.rrEnabled", "composite.russian-roulette", true);
+            /**
+             * Fused trace: one dispatch that runs the camera ray, its guides and the bounce loop instead
+             * of the primary/indirect pair. Read per frame, so a change takes effect on the next frame.
+             * The renderer keeps the two-pass pipeline on a frame that has reservoir temporal reuse or
+             * indirect subsampling on, because a fused dispatch would let the path loop read pass A output
+             * of pixels no invocation has written yet.
+             */
+            public static final BooleanSetting MONOLITHIC_TRACE =
+                    bool("caustica.rt.monolithicTrace", "composite.monolithic-trace", false);
             public static final BooleanSetting WATER_WAVES =
                     bool("caustica.rt.waterWaves", "composite.water-waves", true);
             /**
@@ -765,564 +837,228 @@ public final class CausticaConfig {
         }
 
         /**
-         * Volumetric media in the air around the terrain: height fog first, with the cloud decks and
-         * the sun shafts following their own phases. Fog, clouds and shafts all ship off, so a fresh
-         * install spends its frame budget on the traced world and the volume preset row is the way
-         * back in. The volume shaders gate on flags the renderer only sets from these values.
+         * Clouds and air fog: the ITRP-style marched cumulus deck, ported from Caustica-Horizon, plus
+         * the uniform height fog and the patchy "sea of clouds" band. The shaders are in
+         * itrp_volume.slang.
+         *
+         * <p>Clouds and fog ship off: cloud mode 0 compiles the cloud work out of the raygen and the
+         * height fog is disabled, so a fresh config traces the sky as the vanilla renderer left it.
+         * The numbers below are the authored values a frame uses once either is switched on.
          */
         public static final class Volume {
+            /** No cloud work at all; the sky is bit-identical to one without a cloud layer. */
+            public static final int CLOUD_OFF = 0;
+            /** The ITRP-style marched cumulus deck. */
+            public static final int CLOUD_MARCHED = 1;
+
             /**
-             * Master switch of the analytic height fog. Requires a dimension with sky light: the fog's
-             * ambient term reads the sky irradiance basis, which is only baked where the sky lights the
-             * world, so the renderer forces the fog off elsewhere regardless of this value.
+             * Whether the marched deck renders. The mode rides the frame flags (bit 21), so a mode-0
+             * frame selects the raygen records with the cloud code compiled out.
+             */
+            public static final IntSetting CLOUD_MODE =
+                    clampedInt("caustica.rt.clouds.mode", "volume.cloud-mode", CLOUD_OFF,
+                            CLOUD_OFF, CLOUD_MARCHED);
+            /**
+             * The quality preset (0 Off .. 4 Ultra). It is a trigger, not a stored tier: changing it
+             * writes {@link #CLOUD_MODE}, {@link #VOL_QUALITY} and {@link #FOG_ENABLED} through
+             * {@code CausticaSettings.afterChange}, and the row reads its label back from those three
+             * (see {@link #currentTier}), so editing any individual control shows "Custom" rather than
+             * pretending the preset still holds.
+             */
+            public static final IntSetting QUALITY =
+                    clampedInt("caustica.rt.volume.quality", "volume.quality", 1, 0, 4);
+            /** Wind speed multiplier: the clock the deck's drift and its noise evolution run on. */
+            public static final FloatSetting CLOUD_SPEED =
+                    clampedFloat("caustica.rt.clouds.speed", "volume.cloud-speed",
+                            1.0f, 0.0f, 3.0f);
+            /** How strongly rain thickens and closes the deck, 0..1. */
+            public static final FloatSetting CLOUD_RAIN =
+                    clampedFloat("caustica.rt.clouds.rain", "volume.cloud-rain",
+                            1.0f, 0.0f, 1.0f);
+            /**
+             * Whether the deck shadows the sun. Off leaves block lights and skylight untouched and
+             * removes the cloud sample from every NEE site and fog sun leg.
+             */
+            public static final BooleanSetting CLOUD_SHADOW =
+                    bool("caustica.rt.clouds.shadow", "volume.cloud-shadow", true);
+
+            // ---- The marched deck's option set. ----
+            /** Absolute base altitude of the marched deck (blocks). */
+            public static final FloatSetting VOL_ALTITUDE =
+                    clampedFloat("caustica.rt.clouds.volAltitude", "volume.cloud-vol-altitude",
+                            550.0f, 100.0f, 3000.0f);
+            /** Deck thickness (blocks). */
+            public static final FloatSetting VOL_THICKNESS =
+                    clampedFloat("caustica.rt.clouds.volThickness", "volume.cloud-vol-thickness",
+                            400.0f, 100.0f, 3000.0f);
+            /** Clear-sky coverage of the marched deck, 0..1. */
+            public static final FloatSetting VOL_COVERAGE =
+                    clampedFloat("caustica.rt.clouds.volCoverage", "volume.cloud-vol-coverage",
+                            0.4f, 0.05f, 0.98f);
+            /** Rain coverage of the marched deck, 0..1. */
+            public static final FloatSetting VOL_RAIN_COVERAGE =
+                    clampedFloat("caustica.rt.clouds.volRainCoverage", "volume.cloud-vol-rain-coverage",
+                            0.96f, 0.05f, 0.98f);
+            /** Density multiplier of the marched deck. */
+            public static final FloatSetting VOL_DENSITY =
+                    clampedFloat("caustica.rt.clouds.volDensity", "volume.cloud-vol-density",
+                            1.16f, 0.01f, 3.0f);
+            /** Noise scale multiplier of the marched deck. */
+            public static final FloatSetting VOL_SCALE =
+                    clampedFloat("caustica.rt.clouds.volScale", "volume.cloud-vol-scale",
+                            1.7f, 0.1f, 3.0f);
+            /** Sunlight strength of the marched deck, clear sky. */
+            public static final FloatSetting VOL_SUNLIGHT =
+                    clampedFloat("caustica.rt.clouds.volSunlight", "volume.cloud-vol-sunlight",
+                            3.0f, 0.0f, 8.0f);
+            /** Rain density override; 0 keeps the clear-sky value. */
+            public static final FloatSetting VOL_RAIN_DENSITY =
+                    clampedFloat("caustica.rt.clouds.volRainDensity", "volume.cloud-vol-rain-density",
+                            0.0f, 0.0f, 4.0f);
+            /** Rain scale override; 0 keeps the clear-sky value. */
+            public static final FloatSetting VOL_RAIN_SCALE =
+                    clampedFloat("caustica.rt.clouds.volRainScale", "volume.cloud-vol-rain-scale",
+                            0.0f, 0.0f, 4.0f);
+            /** Sunlight strength of the marched deck in rain. */
+            public static final FloatSetting VOL_RAIN_SUNLIGHT =
+                    clampedFloat("caustica.rt.clouds.volRainSunlight", "volume.cloud-vol-rain-sunlight",
+                            0.4f, 0.0f, 8.0f);
+            /** Skylight strength of the marched deck. */
+            public static final FloatSetting VOL_SKYLIGHT =
+                    clampedFloat("caustica.rt.clouds.volSkylight", "volume.cloud-vol-skylight",
+                            1.0f, 0.0f, 4.0f);
+            /** Base shape-noise frequency (tiles per scaled block). */
+            public static final FloatSetting VOL_BASE_NOISE =
+                    clampedFloat("caustica.rt.clouds.volBaseNoise", "volume.cloud-vol-base-noise",
+                            0.0007f, 0.0001f, 0.005f);
+            /** Detail-noise frequency. */
+            public static final FloatSetting VOL_DETAIL_NOISE =
+                    clampedFloat("caustica.rt.clouds.volDetailNoise", "volume.cloud-vol-detail-noise",
+                            0.007f, 0.001f, 0.05f);
+            /** Strength of the detail erosion. */
+            public static final FloatSetting VOL_DETAIL_STRENGTH =
+                    clampedFloat("caustica.rt.clouds.volDetailStrength", "volume.cloud-vol-detail-strength",
+                            1.0f, 0.0f, 3.0f);
+            /** Offset of the low-frequency coverage map. */
+            public static final FloatSetting VOL_COVERAGE_OFFSET =
+                    clampedFloat("caustica.rt.clouds.volCoverageOffset", "volume.cloud-vol-coverage-offset",
+                            0.68f, 0.0f, 1.0f);
+            /** Step-budget multiplier: the deck's quality dial (step count and light-march detail). */
+            public static final FloatSetting VOL_QUALITY =
+                    clampedFloat("caustica.rt.clouds.volQuality", "volume.cloud-vol-quality",
+                            3.0f, 0.4f, 3.0f);
+
+            /**
+             * Master switch of the air fog: the uniform height fog plus, if {@link #FOG_LAYER} is above
+             * zero, the patchy band. Requires a dimension with sky light — the fog's ambient term is the
+             * sky dome, which has no meaning where the sky does not light the world.
              */
             public static final BooleanSetting FOG_ENABLED =
-                    bool("caustica.rt.volume.fog", "volume.fog", false);
+                    bool("caustica.rt.fog.enabled", "volume.fog", false);
             /**
-             * Rayleigh density of the fog at its base: the profile's value that the per-channel
-             * scattering coefficient multiplies into an extinction. That coefficient is what makes the
-             * air an aerial perspective — blue is extinguished about four times faster than red per
-             * block, so at the default 0.0078 blue fades out within 280 blocks and red within 1.1 km.
-             * The range tops out at 0.02, a hundred-block sea mist.
+             * Multiplier on the uniform fog's base density (the reference is 0.0006/block at sea level,
+             * thinning with height). 0 leaves only the patchy band and the sky's own haze.
              */
-            public static final FloatSetting FOG_DENSITY =
-                    clampedFloat("caustica.rt.volume.fogDensity", "volume.fog-density",
-                            0.0078f, 0.0f, 0.02f);
-            /**
-             * How much of the dawn/dusk peak the fog loses at noon and at night, 0..1. The day factor
-             * multiplies {@link #FOG_DENSITY}: 1 across the horizon where the low-sun mist lives,
-             * 1 - decay at noon, and a quarter again as much at midnight so night fog stays slightly
-             * thicker than noon fog. 0 holds the density flat through the whole day, which is the
-             * physical value for Rayleigh air: the term is the same at midnight as at noon. Raise it to
-             * bring back a mist that belongs to the hour.
-             */
-            public static final FloatSetting FOG_DAY_DECAY =
-                    clampedFloat("caustica.rt.volume.fogDayDecay", "volume.fog-day-decay",
-                            0.8f, 0.0f, 1.0f);
-
-            /**
-             * Fog density multiplier for a sun elevation in -1..1: +1 at noon, 0 at 06:00/18:00, -1 at
-             * midnight. A gaussian in elevation (sigma ~14 degrees) is the twilight peak; smoothstep
-             * plateaus hold the noon and night floors so the fog never fully leaves away from the
-             * horizon. Both plateaus ramp in past +/-0.10 elevation so the twilight peak owns the
-             * horizon stretch unopposed.
-             */
-            public static float fogDayFactor(float sunElevation, float decay) {
-                float twilight = (float) Math.exp(-(sunElevation * sunElevation) / (0.25f * 0.25f));
-                float dayPlateau = Math.clamp((sunElevation - 0.10f) / 0.30f, 0.0f, 1.0f);
-                dayPlateau = dayPlateau * dayPlateau * (3.0f - 2.0f * dayPlateau);
-                float nightPlateau = Math.clamp((-sunElevation - 0.10f) / 0.30f, 0.0f, 1.0f);
-                nightPlateau = nightPlateau * nightPlateau * (3.0f - 2.0f * nightPlateau);
-                float noon = 1.0f - decay;
-                float night = Math.min(1.0f, 1.25f * noon);
-                return Math.max(twilight, Math.max(dayPlateau * noon, nightPlateau * night));
-            }
-
-            /**
-             * Height scale H of the exponential falloff, in blocks: density at the base divided by e
-             * every H blocks of altitude. 43 blocks is a half-life of 30, so the air thins by half every
-             * thirty blocks above the base. Small values hug the ground, large ones fill valleys.
-             */
+            public static final FloatSetting FOG_BASE =
+                    clampedFloat("caustica.rt.fog.base", "volume.fog-base", 0.3f, 0.0f, 1.0f);
+            /** Height falloff of the uniform fog (blocks): density drops by e every this many blocks. */
             public static final FloatSetting FOG_HEIGHT =
-                    clampedFloat("caustica.rt.volume.fogHeight", "volume.fog-height",
-                            24.0f, 2.0f, 128.0f);
+                    clampedFloat("caustica.rt.fog.height", "volume.fog-height", 24.0f, 16.0f, 256.0f);
             /**
-             * The fog base in absolute world Y. Below it the density is constant at
-             * {@link #FOG_DENSITY}; above it the exponential falloff takes over. The default 93 puts the
-             * fog's shoulder thirty blocks above sea level. The renderer rebases this into terrain
-             * coordinates per frame, so the profile stays pinned to the world when the terrain origin
-             * shifts.
+             * Switch for the weather's own haze: the rain's aerial perspective and the extra thickness it
+             * gives the uniform fog. Independent of {@link #FOG_ENABLED}, because the aerial perspective
+             * needs no height fog; {@link #FOG_RAIN} scales everything this switch turns on.
              */
-            public static final FloatSetting FOG_BASE_Y =
-                    clampedFloat("caustica.rt.volume.fogBaseY", "volume.fog-base-y",
-                            93.0f, -64.0f, 320.0f);
+            public static final BooleanSetting RAIN_FOG_ENABLED =
+                    bool("caustica.rt.fog.rainEnabled", "volume.rain-fog", true);
             /**
-             * Henyey–Greenstein anisotropy of the fog's phase function. Rayleigh scattering is
-             * symmetric, so 0 (isotropic) is the physical value and the default. Raising it forward-
-             * scatters, which brightens a look toward the sun through haze and reads as a beam; the
-             * useful range is roughly 0.3..0.6 once the term has a forward lobe to speak of.
+             * Gain on the rain fog that {@link #RAIN_FOG_ENABLED} switches: the rain's aerial perspective
+             * and how much it thickens the uniform fog. The two are one dial because they are one
+             * perception — a downpour closing the view in. {@code 0} makes the weather's haze inert
+             * without moving the switch.
              */
-            public static final FloatSetting FOG_ANISOTROPY =
-                    clampedFloat("caustica.rt.volume.fogAnisotropy", "volume.fog-anisotropy",
-                            0.0f, -0.9f, 0.9f);
+            public static final FloatSetting FOG_RAIN =
+                    clampedFloat("caustica.rt.fog.rain", "volume.fog-rain", 0.0f, 0.0f, 4.0f);
+            /** Strength of the far-distance sky haze that distant terrain fades into. */
+            public static final FloatSetting FOG_HAZE =
+                    clampedFloat("caustica.rt.fog.haze", "volume.fog-haze", 1.0f, 0.0f, 2.0f);
+            /** Gain on the sun's in-scatter through the uniform fog. */
+            public static final FloatSetting FOG_SUN =
+                    clampedFloat("caustica.rt.fog.sun", "volume.fog-sun", 1.0f, 0.0f, 8.0f);
             /**
-             * Single-scatter albedo of the fog, shared by all channels: the fraction of extinguished
-             * light the fog re-scatters rather than absorbs. 1.0 is the Rayleigh limit — clear air
-             * absorbs nothing — and lower values turn the haze toward smoke. Also the ratio the
-             * closed-form in-scatter integral assumes between scattering and extinction.
+             * Strength of the patchy band between {@link #FOG_LAYER_BOTTOM} and {@link #FOG_LAYER_TOP}.
+             * 0 is off; the ITRP look runs it at 1 with the band low enough to read as ground mist.
              */
-            public static final FloatSetting FOG_ALBEDO =
-                    clampedFloat("caustica.rt.volume.fogAlbedo", "volume.fog-albedo",
+            public static final FloatSetting FOG_LAYER =
+                    clampedFloat("caustica.rt.fog.layer", "volume.fog-layer", 0.0f, 0.0f, 4.0f);
+            /** Absolute Y of the band's lower cutoff. */
+            public static final FloatSetting FOG_LAYER_BOTTOM =
+                    clampedFloat("caustica.rt.fog.layerBottom", "volume.fog-layer-bottom",
+                            30.0f, -64.0f, 320.0f);
+            /** Absolute Y of the band's densest height. */
+            public static final FloatSetting FOG_LAYER_TOP =
+                    clampedFloat("caustica.rt.fog.layerTop", "volume.fog-layer-top",
+                            100.0f, -64.0f, 320.0f);
+            /** How many blocks the band takes to fade above its centre. */
+            public static final FloatSetting FOG_LAYER_FALLOFF =
+                    clampedFloat("caustica.rt.fog.layerFalloff", "volume.fog-layer-falloff",
+                            40.0f, 1.0f, 100.0f);
+            /** Patch coverage of the band's noise field, 0..1. */
+            public static final FloatSetting FOG_LAYER_COVERAGE =
+                    clampedFloat("caustica.rt.fog.layerCoverage", "volume.fog-layer-coverage",
+                            0.6f, 0.0f, 1.0f);
+            /** Ambient (sky) gain on the band's in-scatter. */
+            public static final FloatSetting FOG_LAYER_LIGHT =
+                    clampedFloat("caustica.rt.fog.layerLight", "volume.fog-layer-light",
+                            1.0f, 0.0f, 10.0f);
+            /** Sun gain on the band's in-scatter. */
+            public static final FloatSetting FOG_LAYER_SUN =
+                    clampedFloat("caustica.rt.fog.layerSun", "volume.fog-layer-sun",
+                            1.0f, 0.0f, 5.0f);
+            /** Self-absorption of the band: higher values keep the sun out of thick wisps. */
+            public static final FloatSetting FOG_LAYER_ABSORB =
+                    clampedFloat("caustica.rt.fog.layerAbsorb", "volume.fog-layer-absorb",
+                            1.0f, 0.1f, 10.0f);
+            /** Even veil inside the band, 0..1: blends a distant background into the haze. */
+            public static final FloatSetting FOG_LAYER_VEIL =
+                    clampedFloat("caustica.rt.fog.layerVeil", "volume.fog-layer-veil",
                             0.0f, 0.0f, 1.0f);
-            /**
-             * Weight of the sky-irradiance ambient term in the fog's in-scatter. This is what keeps
-             * night fog from going black: the term is the sky's own SH irradiance, so it fades with the
-             * sky instead of adding a constant glow.
-             */
-            public static final FloatSetting FOG_AMBIENT =
-                    clampedFloat("caustica.rt.volume.fogAmbient", "volume.fog-ambient",
-                            1.0f, 0.0f, 1.0f);
-            /**
-             * The fog in-scatter's one-per-pixel geometric shadow ray toward the dominant celestial
-             * body. Off leaves the sun term unoccluded — uniform bright fog with no god rays.
-             */
-            public static final BooleanSetting FOG_SHADOW =
-                    bool("caustica.rt.volume.fogShadow", "volume.fog-shadow", false);
-            /**
-             * The marched fog tier: steps the fog integral instead of using the closed form, so the
-             * density can gather into FBM billows ({@link #FOG_NOISE}) and every march sample casts its
-             * own sun shadow ray. Costly — steps density evaluations plus up to steps shadow rays per
-             * segment — but with noise at zero it converges to the analytic tier's exact result. Off
-             * dispatches the no-march raygen records, whose SPIR-V omits the integrator entirely: the
-             * closed form's frame should not pay registers for code it can never reach.
-             */
-            public static final BooleanSetting FOG_MARCH =
-                    bool("caustica.rt.volume.fogMarch", "volume.fog-march", false);
-            /**
-             * Amplitude of the FBM billow modulation, 0..1: the density multiplier spans
-             * [1-a, 1+a] around the analytic height profile. 0 reproduces the analytic field exactly,
-             * which is what the march-to-analytic convergence test assumes.
-             */
-            public static final FloatSetting FOG_NOISE =
-                    clampedFloat("caustica.rt.volume.fogNoise", "volume.fog-noise",
-                            0.5f, 0.0f, 1.0f);
-            /**
-             * Wind speed in blocks per second: how fast the billow field drifts horizontally. The
-             * drift is a monotone translation of a world-anchored field, so cloud shadows and fog
-             * shapes move smoothly instead of boiling per frame.
-             */
-            public static final FloatSetting FOG_WIND_SPEED =
-                    clampedFloat("caustica.rt.volume.fogWindSpeed", "volume.fog-wind-speed",
-                            2.0f, 0.0f, 32.0f);
-            /** Wind azimuth in degrees; 0 blows toward +X (east). */
-            public static final FloatSetting FOG_WIND_ANGLE =
-                    clampedFloat("caustica.rt.volume.fogWindAngle", "volume.fog-wind-angle",
-                            0.0f, 0.0f, 360.0f);
-            /**
-             * March samples per path segment. The midpoint-quadrature error falls roughly with the
-             * square of this; 16 is a balanced default, 8 reads grainy in billows, 64 is the
-             * convergence reference.
-             */
-            public static final IntSetting FOG_MARCH_STEPS =
-                    clampedInt("caustica.rt.volume.fogMarchSteps", "volume.fog-march-steps",
-                            32, 4, 64);
-            /**
-             * Blue-noise jitter of the march samples, 0..1. 0 places every sample at its step's exact
-             * midpoint (banding shows as the step edges); 1 scatters each sample uniformly inside its
-             * step, dithering the edges into a stable grain the denoiser resolves.
-             */
-            public static final FloatSetting FOG_JITTER =
-                    clampedFloat("caustica.rt.volume.fogJitter", "volume.fog-jitter",
-                            1.0f, 0.0f, 1.0f);
-            /**
-             * How strongly rain thickens the fog: the pushed density scales by 1 + boost·rainLevel,
-             * on top of (not instead of) the day curve. 0 keeps the fog weather-blind.
-             */
-            public static final FloatSetting FOG_RAIN_BOOST =
-                    clampedFloat("caustica.rt.volume.fogRainBoost", "volume.fog-rain-boost",
-                            0.5f, 0.0f, 1.0f);
 
-            /**
-             * Density fraction fully-shadowed fog keeps (the shadow cull's floor): 0 hard-culls the
-             * fog from shadow (crisp but sterile edges), higher values keep more milk in sealed rooms
-             * and shaded valleys. Rides fog1.w into the shaders; both the analytic and the marched
-             * tier read the same floor.
-             */
-            public static final FloatSetting FOG_SHADOW_FLOOR =
-                    clampedFloat("caustica.rt.volume.fogShadowFloor", "volume.fog-shadow-floor",
-                            0.10f, 0.0f, 0.95f);
-
-            /**
-             * The world border's haze: the air closes in as the camera comes near a world border. It is one
-             * flat extinction added to the height fog's own medium — same albedo, same phase, same sun and
-             * sky terms — so it works with {@link #FOG_ENABLED} off, and it needs a dimension with sky light
-             * for the same reason the fog does.
-             *
-             * <p>Off by default and inert wherever the border sits further out than
-             * {@link #BOUNDARY_FOG_RAMP}, which is the ordinary case: the default border is ~30 million
-             * blocks away. It reads the border the server sends, so a shrunk one
-             * (<c>/worldborder set 200</c>) is what brings it into view.
-             */
-            public static final BooleanSetting BOUNDARY_FOG_ENABLED =
-                    bool("caustica.rt.volume.boundaryFog", "volume.boundary-fog", false);
-            /**
-             * Extinction at the border itself, in 1/block, on the same scale as {@link #FOG_DENSITY}: 0.06
-             * leaves roughly 17 blocks of visibility at the wall. The veil reaches this value only at the
-             * border; {@link #boundaryExtinction} ramps it down across {@link #BOUNDARY_FOG_RAMP}.
-             */
-            public static final FloatSetting BOUNDARY_FOG_DENSITY =
-                    clampedFloat("caustica.rt.volume.boundaryFogDensity", "volume.boundary-fog-density",
-                            0.06f, 0.0f, 0.25f);
-            /**
-             * The band of camera-to-border distance the haze closes over, in blocks. A fixed dial rather than
-             * the border's own warning distance, because that one defaults to 5 blocks — too narrow to see
-             * coming, and the point of the effect is that the horizon goes long before the wall does.
-             */
-            public static final FloatSetting BOUNDARY_FOG_RAMP =
-                    clampedFloat("caustica.rt.volume.boundaryFogRamp", "volume.boundary-fog-ramp",
-                            8.0f, 8.0f, 1024.0f);
-
-            /**
-             * The haze's extinction for a camera {@code distanceToBorder} blocks from the nearest border
-             * plane: the full density at the wall, falling as the square across the ramp so the band's outer
-             * two thirds stay nearly clear and the veil announces itself instead of dimming the whole world.
-             * A negative distance — the camera outside the border — clamps to the peak rather than running
-             * the ramp backwards, and a distance at or beyond the ramp is exactly zero, which is what keeps
-             * the pushed lane inert for the border nobody walks to.
-             */
-            public static float boundaryExtinction(double distanceToBorder, float rampBlocks,
-                                                   float maxSigma) {
-                if (maxSigma <= 0.0f || rampBlocks <= 0.0f) {
-                    return 0.0f;
-                }
-                double over = Math.max(distanceToBorder, 0.0) / (double) rampBlocks;
-                if (over >= 1.0) {
-                    return 0.0f;
-                }
-                float f = 1.0f - (float) over;
-                return maxSigma * f * f;
-            }
-
-            /**
-             * The render distance's edge: distant terrain dissolves into the sky before the loaded world
-             * stops, so the hard stepped cliff at the horizon goes. Unlike {@link #BOUNDARY_FOG_ENABLED} it is
-             * not a medium — no density, no in-scatter, no light of its own — but a coverage that blends the
-             * finished pixel toward the sky behind it, measured from the EYE so a reflection of the far world
-             * carries the same fade the direct view does.
-             *
-             * <p>Off by default, and it needs sky light because the sky it dissolves into is the atmosphere's.
-             */
+            // ---- The render edge's fade (volume.slang). Not a medium: a blend toward the sky. ----
             public static final BooleanSetting EDGE_FADE_ENABLED =
                     bool("caustica.rt.volume.edgeFade", "volume.edge-fade", false);
-            /**
-             * How much of the farthest visible terrain has dissolved by the time the view reaches the render
-             * edge, 0..1. 0.9 leaves a tenth of the surface showing; 1.0 dissolves the boundary completely.
-             * This is the coverage the fade reaches AT the edge, and the shader ramps smoothly up to it from
-             * {@link #EDGE_FADE_START}, so it is the only dial for how far the edge goes and it keeps its
-             * meaning when the render distance changes.
-             */
+            /** Coverage the fade reaches AT the render edge, 0..1. */
             public static final FloatSetting EDGE_FADE_OPACITY =
                     clampedFloat("caustica.rt.volume.edgeFadeOpacity", "volume.edge-fade-opacity",
                             0.30f, 0.0f, 1.0f);
-            /**
-             * How much of the render distance stays untouched, 0..1: the fade begins at this fraction of the
-             * way out and climbs across the rest. 0.5 keeps the near half of the view clear; 0 starts the
-             * dissolve at the eye, which thins the whole view rather than treating its edge.
-             */
+            /** Fraction of the render distance that stays untouched before the fade begins, 0..0.95. */
             public static final FloatSetting EDGE_FADE_START =
                     clampedFloat("caustica.rt.volume.edgeFadeStart", "volume.edge-fade-start",
                             0.95f, 0.0f, 0.95f);
-
-            /**
-             * Clear-air sun shafts: airlight that makes the sun's beams visible with the height fog
-             * off. The two are separate media on purpose — the fog's transmittance is what makes a
-             * scene hazy, so god rays that ride the fog always arrive with a veil. This one adds light
-             * and attenuates nothing, and it is what a player wants when the air should stay clear but
-             * the beams should not.
-             *
-             * <p>The same switch runs the underwater shafts, whose own medium and extinction
-             * ({@link #WATER_SHAFT_DENSITY}) are configured separately.
-             *
-             * <p>Off by default: the per-pixel sun-visibility probes are one of the more expensive
-             * per-frame additions, so a fresh install keeps the frame budget for the rest.
-             */
-            public static final BooleanSetting SHAFT_ENABLED =
-                    bool("caustica.rt.volume.shafts", "volume.shafts", false);
-            /**
-             * Extinction of the shaft medium, in 1/block. It is what sets how fast the beams fade with
-             * distance — the reciprocal is the e-folding length. The default 0.02 fades a beam to a
-             * third over 50 blocks and leaves almost nothing of it at 192; at 0.0025 a canopy a few
-             * blocks overhead scattered almost nothing.
-             */
-            public static final FloatSetting SHAFT_DENSITY =
-                    clampedFloat("caustica.rt.volume.shaftDensity", "volume.shaft-density",
-                            0.02f, 0.0f, 0.05f);
-            /**
-             * Henyey–Greenstein anisotropy of the shaft phase. This is the knob that turns "lit air"
-             * into a beam: a forward lobe puts the light where the view and the sun line up, which is
-             * where a god ray lives. 0 is isotropic and reads as a flat glow; the default 0.2 leans
-             * the phase just far enough that a beam has a direction, while above ~0.8 the beams
-             * collapse into a halo around the sun and the shades lose them entirely.
-             */
-            public static final FloatSetting SHAFT_ANISOTROPY =
-                    clampedFloat("caustica.rt.volume.shaftAnisotropy", "volume.shaft-anisotropy",
-                            0.2f, 0.0f, 0.95f);
-            /**
-             * How far the beams are integrated, in blocks. Only the air within this distance of the
-             * camera scatters: a shorter reach keeps the effect local to the geometry that casts the
-             * shadows in front of the player, a longer one carries beams across a whole valley. The
-             * shader's cost is per-pixel constant — the reach is not a sample count.
-             */
-            public static final FloatSetting SHAFT_DISTANCE =
-                    clampedFloat("caustica.rt.volume.shaftDistance", "volume.shaft-distance",
-                            512.0f, 16.0f, 512.0f);
-            /**
-             * Strength of the finished in-scatter, 1 = the physical single scatter of the medium at
-             * {@link #SHAFT_DENSITY}. The default sits below 1 because the medium is deliberately far
-             * denser than real air; this is the slider to reach for when the beams are too strong or
-             * too subtle, and raising it is cheaper than raising the density.
-             */
-            public static final FloatSetting SHAFT_INTENSITY =
-                    clampedFloat("caustica.rt.volume.shaftIntensity", "volume.shaft-intensity",
-                            0.9f, 0.0f, 2.0f);
-
-            /**
-             * Extinction of the underwater shaft medium, in 1/block; 0 (the default) leaves the
-             * underwater beams off.
-             *
-             * <p>Deliberately its own medium rather than a property of the water body, so the beams
-             * can be lit without changing how opaque the water is. At 0.03 the e-folding is 33 blocks
-             * — long enough for a beam to read, short enough that the column never saturates into a
-             * flat glow.
-             */
-            public static final FloatSetting WATER_SHAFT_DENSITY =
-                    clampedFloat("caustica.rt.volume.waterShaftDensity", "volume.water-shaft-density",
-                            0.0f, 0.0f, 0.5f);
-            /**
-             * Ceiling on the underwater forward lobe: how much the sun's own direction may brighten the
-             * water over the rest of it, as a phase value.
-             *
-             * <p>This is the knob that keeps the surface you look up at from turning white. The lobe
-             * peaks about 80x over its back-scatter value, and a grazing path to the surface is long,
-             * so the physical peak arrives an order of magnitude over the water it sits in front of.
-             * Lower values give the beams more directionality (and more risk at the surface); higher
-             * values flatten the column into a brighter, softer body of water. 0 leaves the water with
-             * no sun direction at all.
-             */
-            public static final FloatSetting WATER_SHAFT_CEILING =
-                    clampedFloat("caustica.rt.volume.waterShaftCeiling", "volume.water-shaft-ceiling",
-                            0.10f, 0.0f, 0.6f);
-
-            /**
-             * The planar cloud sheet and its shadow field. Off keeps every consumer inert:
-             * the sheet never renders, the NEE cloud shadow multiplies by exactly 1, and the fog/water
-             * sun legs are untouched — the md5 baseline survives.
-             */
-            public static final BooleanSetting CLOUD_ENABLED =
-                    bool("caustica.rt.volume.cloud", "volume.cloud", false);
-            /**
-             * Whether the deck's shadow field dims the sun. Off keeps the visible layer and its sky
-             * exactly as they are, but every cloud-shadow lookup returns 1, so terrain, fog, water and
-             * shafts are lit as under a clear sky; a downward view with no visible deck then drops to
-             * the cloud-free raygen as well.
-             */
-            public static final BooleanSetting CLOUD_SHADOW =
-                    bool("caustica.rt.volume.cloudShadow", "volume.cloud-shadow", true);
-            /**
-             * Threshold the shape mask is compared against, 0..2 — the cloud deck's own coverage
-             * dial, not a fraction of the dome. 0.7 is nearly clear, 1.0 leaves broken cumulus heaps
-             * with blue sky between them, 1.2 covers about two thirds of the sky and 1.8 closes into
-             * an unbroken overcast. The two high sheets thicken with it but stay thin.
-             */
-            public static final FloatSetting CLOUD_COVERAGE =
-                    clampedFloat("caustica.rt.volume.cloudCoverage", "volume.cloud-coverage",
-                            0.7f, 0.0f, 2.0f);
-            /**
-             * Absolute world height of the cloud plane (the sheet and the shadow field share it).
-             * Already-rebased on the way into the shader like the fog base.
-             */
-            public static final FloatSetting CLOUD_ALTITUDE =
-                    clampedFloat("caustica.rt.volume.cloudAltitude", "volume.cloud-altitude",
-                            312.0f, -64.0f, 1024.0f);
-            /**
-             * Height scale of the two cumulus decks, in blocks. The low deck stands 0.56 of it above
-             * the cloud base and the towering deck 1.21 of it, one 0.65 gap higher, so this dial
-             * deepens both bodies together without touching a coverage, a density or a wind: the
-             * cloud gets taller, not wider, and no body moves sideways.
-             */
-            public static final FloatSetting CLOUD_THICKNESS =
-                    clampedFloat("caustica.rt.volume.cloudThickness", "volume.cloud-thickness",
-                            112.0f, 8.0f, 1024.0f);
-            /**
-             * Horizontal scale of every deck's noise, in blocks against the authored 368-block
-             * reference: 368 leaves the layer tables as written, smaller makes small puffs, larger
-             * makes wide decks. Height is not affected — the two dials are the two axes of the cloud.
-             */
-            public static final FloatSetting CLOUD_SIZE =
-                    clampedFloat("caustica.rt.volume.cloudSize", "volume.cloud-size",
-                            1088.0f, 32.0f, 2048.0f);
-            /**
-             * Multiplier on every deck's authored extinction, so it moves the shadow strength and the
-             * body's opacity together. 1 is the authored table (a cumulus at 0.5/block, a cirrus at
-             * 0.005); 0 leaves a clear sky whatever the coverage says.
-             */
-            public static final FloatSetting CLOUD_DENSITY =
-                    clampedFloat("caustica.rt.volume.cloudDensity", "volume.cloud-density",
-                            2.0f, 0.0f, 2.0f);
-            /**
-             * How strongly the cloud layer gathers into weather systems with clear sky between them,
-             * 0..1. 0 sprinkles instances uniformly across the grid; 1 clusters them into distinct
-             * fields (and breathes their footprint, so sparse skies carry smaller decks). Fades out
-             * near full coverage, so 100% coverage still delivers a solid overcast.
-             */
-            public static final FloatSetting CLOUD_PATCHINESS =
-                    clampedFloat("caustica.rt.volume.cloudPatchiness", "volume.cloud-patchiness",
-                            1.0f, 0.0f, 1.0f);
-            /** Cloud field drift speed, blocks per second, on the wave clock like the fog wind. */
-            public static final FloatSetting CLOUD_WIND_SPEED =
-                    clampedFloat("caustica.rt.volume.cloudWindSpeed", "volume.cloud-wind-speed",
-                            3.0f, 0.0f, 64.0f);
-            /** Wind azimuth in degrees; 0 blows toward +X (east). */
-            public static final FloatSetting CLOUD_WIND_ANGLE =
-                    clampedFloat("caustica.rt.volume.cloudWindAngle", "volume.cloud-wind-angle",
-                            0.0f, 0.0f, 360.0f);
-            /**
-             * How fast the cloud bodies flow, 0..2: a warp scrolls through the baked shapes on the
-             * wave clock, so edges undulate and interiors billow instead of the whole sky sliding
-             * rigidly. The pattern rides the clouds' own drift — it changes the shapes, never the
-             * positions. 0 freezes the shapes; the wind's translate is all that remains.
-             */
-            public static final FloatSetting CLOUD_FLOW =
-                    clampedFloat("caustica.rt.volume.cloudFlow", "volume.cloud-flow",
-                            0.9f, 0.0f, 2.0f);
-            /**
-             * Whether the cloud layer scatters the view of anything that is not the sky dome. With this
-             * on, a ray segment crossing the deck receives the sheet's scattered radiance and has the
-             * surface behind it attenuated by the deck's Beer-Lambert transmittance, so clouds also
-             * veil terrain seen from above and appear in reflections and refractions that end on
-             * geometry. Off keeps the layer a sky-only effect, exactly as a frame rendered before this
-             * switch existed.
-             */
-            public static final BooleanSetting CLOUD_OUT_SCATTER =
-                    bool("caustica.rt.volume.cloudOutScatter", "volume.cloud-out-scatter", false);
-            /**
-             * Distance in blocks where the visible cloud sheet fully dissipates: crossings past it
-             * are not rendered at all, and the fade begins at 60% of this range. The host also uses
-             * a bounded reach derived from this value to decide whether the ground shadow field
-             * remains relevant when no cloud is visible.
-             */
-            public static final FloatSetting CLOUD_FADE_DISTANCE =
-                    clampedFloat("caustica.rt.volume.cloudFadeDistance", "volume.cloud-fade-distance",
-                            7424.0f, 512.0f, 16384.0f);
-            /**
-             * Render the cloud layer as a slab that is walked through instead of crossed once. Off is
-             * the planar sheet and the md5 baseline; on, the default, replaces the sheet with the
-             * volumetric tier, which spends a step budget per primary-ray pixel to gain real vertical
-             * structure, parallax and a lit crown over a dark underbelly. Continuation rays keep the
-             * tier's mean extinction either way, so reflections and bounces do not pay the walk.
-             */
-            public static final BooleanSetting CLOUD_VOLUMETRIC =
-                    bool("caustica.rt.volume.cloudVolumetric", "volume.cloud-volumetric", true);
-            /**
-             * Ceiling on the volumetric tier's step budget per primary-ray pixel. The budget is shared
-             * across the decks in proportion to the slab span each ray catches, capped by a target
-             * step of two erosion cells, so a vertical sight line spends a fraction of it and a
-             * grazing one spends most of it; above ~96 the extra samples stop changing the image.
-             * Only read while {@link #CLOUD_VOLUMETRIC} is on.
-             */
-            public static final IntSetting CLOUD_STEPS =
-                    clampedInt("caustica.rt.volume.cloudSteps", "volume.cloud-steps", 8, 8, 96);
-            /**
-             * Samples the volumetric tier's sun leg takes through its own deck, 1..8. The leg is
-             * clipped to the slab analytically and priced by one density fetch at each sub-segment's
-             * midpoint; 1 is the single midpoint tap the tier shipped with, so the default frame is
-             * unchanged. More samples resolve the light gradient through a body — a crown shadowing
-             * its own base — instead of one point of it standing for the whole leg. Only read while
-             * {@link #CLOUD_VOLUMETRIC} is on; the cost is linear in this on top of the march budget.
-             */
-            public static final IntSetting CLOUD_LIGHT_STEPS =
-                    clampedInt("caustica.rt.volume.cloudLightSteps", "volume.cloud-light-steps", 1, 1, 8);
-            /**
-             * Whether the visible tiers pay for the fine detail: the three-octave erosion cut that
-             * bites a close cumulus silhouette, and the filament curl that warps a cirrus sheet's
-             * detail coordinates. Off reads the shape the ground shadow field and the light legs
-             * already use — the cumulus un-eroded, the sheet unwarped — several texture fetches
-             * cheaper per march sample. The cumulus shape field's own curl stays on, so a deck keeps
-             * its coverage, crown and base, and the shadow it casts, either way.
-             */
-            public static final BooleanSetting CLOUD_DETAIL =
-                    bool("caustica.rt.volume.cloudDetail", "volume.cloud-detail", true);
-            /**
-             * Samples the ground shadow field takes through each deck along the sun leg, 1..4. 1
-             * prices the whole slab at its mid-plane crossing, the estimate the field shipped with;
-             * more samples average the leg's own density profile, so a broken deck's shadow gaps and
-             * a thick deck's dark core resolve instead of one point standing for the column. Every
-             * NEE site, fog sun leg and shaft stratum reads this field, so the cost spreads across
-             * the whole frame rather than landing per cloud pixel.
-             */
-            public static final IntSetting CLOUD_SHADOW_STEPS =
-                    clampedInt("caustica.rt.volume.cloudShadowSteps", "volume.cloud-shadow-steps", 1, 1, 4);
-            /**
-             * How much weather thickens the deck, 0..1. Rain SWELLS every cloud's footprint toward
-             * tiling its grid cell — the sky closes by growth, not by sprinkling more instances —
-             * and multiplies the density (darker shadows under a storm); thunder piles on top of
-             * rain. 0 holds the sky exactly to what the coverage and density sliders say whatever
-             * the weather.
-             */
-            public static final FloatSetting CLOUD_RAIN_BOOST =
-                    clampedFloat("caustica.rt.volume.cloudRainBoost", "volume.cloud-rain-boost",
-                            0.6f, 0.0f, 1.0f);
-
-            /**
-             * Weather strength the deck responds to: rain, with thunder adding a third again because a
-             * thunderstorm decks over harder than the same rain without it.
-             */
-            public static float stormLevel(float rain, float thunder) {
-                return Math.clamp(rain + 0.35f * thunder, 0.0f, 1.0f);
-            }
-
-            /**
-             * The coverage a weather adds to every cumulus deck's threshold. Rain closes the sky by
-             * raising the threshold the shape mask must clear — the same way a real overcast thickens,
-             * from the bodies growing into each other — and thunder stacks on top of rain through
-             * {@link #stormLevel}.
-             */
-            public static float rainCoverage(float storm, float boost) {
-                return 0.4f * Math.clamp(boost * storm, 0.0f, 1.0f);
-            }
-
-            /** The density pushed for a weather: a thicker deck also shadows harder. */
-            public static float rainDensity(float density, float storm, float boost) {
-                return density * (1.0f + 1.6f * boost * storm);
-            }
-
-            /**
-             * The volumetric quality preset: 0..4 is Off / Low / Medium / High / Ultra. Reading it does
-             * nothing on its own, and it is never applied at load — a hand-tuned configuration must not be
-             * rewritten by an update. The shipped switches are a hand-tuned frame rather than any one
-             * tier, so the preset row reads as custom until a tier is picked. Selecting a tier WRITES the
-             * settings below, because a preset that only
-             * overrode them inside the renderer would leave the switches on screen describing a frame
-             * that is not the one being drawn. Tier 0 is the one tier with a hard requirement: it has to
-             * render exactly like the renderer did before any of this existed.
-             */
-            private static final List<Integer> QUALITY_TIERS = List.of(0, 1, 2, 3, 4);
-
-            public static final IntSetting QUALITY =
-                    intChoice("caustica.rt.volume.quality", "volume.quality", 1, QUALITY_TIERS);
 
             /**
              * What one tier turns on, and the numbers it writes where it differs from the defaults. Pure
              * and separate from {@link #applyQuality} so the table can be reasoned about (and tested)
              * without a settings store behind it.
              *
-             * <p>The thresholds climb one effect at a time. Above Off the clouds come back, above Low the
-             * deck becomes volumetric rather than a sheet, above Medium the fog layer returns, and Ultra
-             * additionally marches it. The water column's shafts are NOT in this table: they are the
-             * column's only volumetric term now, and a player reaching for the tier preset is choosing
-             * fog and cloud cost, not giving up the water. The water body's own in-scatter IS in it,
-             * because Off has to render the body as the purely absorbing medium it was.
+             * <p>The thresholds climb one effect at a time: above Off the marched deck comes back, the air
+             * fog comes on with it, and each tier above Low raises the deck's step budget. Past 1.5 the
+             * extra steps stop changing the image, so High and Ultra buy headroom for heavy weather.
              */
-            public record QualityTier(boolean cloud, boolean cloudVolumetric, int cloudSteps,
-                                      boolean fog, boolean fogShadow, boolean fogMarch, int fogMarchSteps,
-                                      boolean waterFog) {
+            public record QualityTier(int cloudMode, float volQuality, boolean fog) {
             }
 
             public static QualityTier qualityTier(int tier) {
                 int t = Math.clamp(tier, 0, 4);
                 return new QualityTier(
-                        t >= 1,                       // cloud
-                        t >= 2,                       // cloudVolumetric
+                        t >= 1 ? CLOUD_MARCHED : CLOUD_OFF,
                         switch (t) {
-                            case 2 -> 12;
-                            case 4 -> 96;
-                            default -> 24;
+                            case 0, 1 -> 1.0f;
+                            case 2 -> 1.5f;
+                            case 3 -> 2.0f;
+                            default -> 3.0f;
                         },
-                        t >= 3,                       // fog
-                        t >= 2,                       // fogShadow
-                        t >= 4,                       // fogMarch
-                        32,                           // fogMarchSteps (only read when marching)
-                        t >= 1);                      // waterFog
+                        t >= 1);
             }
 
             /**
@@ -1333,14 +1069,9 @@ public final class CausticaConfig {
             public static int currentTier() {
                 for (int tier = 0; tier <= 4; tier++) {
                     QualityTier q = qualityTier(tier);
-                    if (q.cloud() == CLOUD_ENABLED.value()
-                            && q.cloudVolumetric() == CLOUD_VOLUMETRIC.value()
-                            && q.cloudSteps() == CLOUD_STEPS.value()
-                            && q.fog() == FOG_ENABLED.value()
-                            && q.fogShadow() == FOG_SHADOW.value()
-                            && q.fogMarch() == FOG_MARCH.value()
-                            && q.fogMarchSteps() == FOG_MARCH_STEPS.value()
-                            && q.waterFog() == CausticaConfig.Rt.Composite.WATER_FOG.value()) {
+                    if (q.cloudMode() == CLOUD_MODE.value()
+                            && Math.abs(q.volQuality() - VOL_QUALITY.value()) < 1.0e-4f
+                            && q.fog() == FOG_ENABLED.value()) {
                         return tier;
                     }
                 }
@@ -1349,19 +1080,13 @@ public final class CausticaConfig {
 
             /**
              * The one option whose value means "write these other ones". It is a write rather than a
-             * multiplier: afterwards the individual controls hold the tier's numbers and are the truth,
-             * so picking a tier and then turning fog off simply leaves fog off.
+             * multiplier: afterwards the individual controls hold the tier's numbers and are the truth.
              */
             public static void applyQuality(int tier) {
                 QualityTier q = qualityTier(tier);
-                CLOUD_ENABLED.set(q.cloud());
-                CLOUD_VOLUMETRIC.set(q.cloudVolumetric());
-                CLOUD_STEPS.set(q.cloudSteps());
+                CLOUD_MODE.set(q.cloudMode());
+                VOL_QUALITY.set(q.volQuality());
                 FOG_ENABLED.set(q.fog());
-                FOG_SHADOW.set(q.fogShadow());
-                FOG_MARCH.set(q.fogMarch());
-                FOG_MARCH_STEPS.set(q.fogMarchSteps());
-                CausticaConfig.Rt.Composite.WATER_FOG.set(q.waterFog());
             }
 
             private Volume() {
@@ -1373,8 +1098,8 @@ public final class CausticaConfig {
          *
          * <p>These sit above the individual LabPBR channels so a player can isolate one channel against the
          * rest — a pack's emissive map against the block light around it, or porosity against wetness —
-         * without editing the pack. Every switch defaults to on, so a build that ignores this section
-         * renders exactly what one without it did.
+         * without editing the pack. The texture channels are honoured by default; the two optional
+         * parallax passes, height-map self-shadowing and entity height fields, start off.
          */
         public static final class Materials {
             /**
@@ -1405,7 +1130,7 @@ public final class CausticaConfig {
              * the base march actually displaced.
              */
             public static final BooleanSetting PARALLAX_SHADOW =
-                    bool("caustica.rt.materials.parallaxShadow", "materials.parallax-shadow", true);
+                    bool("caustica.rt.materials.parallaxShadow", "materials.parallax-shadow", false);
             /** Run height-field parallax on entities as well as on terrain. */
             public static final BooleanSetting ENTITY_PARALLAX =
                     bool("caustica.rt.materials.entityParallax", "materials.entity-parallax", false);
@@ -1475,34 +1200,37 @@ public final class CausticaConfig {
                     clampedFloat("caustica.rt.rainSkyDarkening", "sky.rain-darkening",
                             1.0f, 0.0f, 1.0f);
             /**
-             * Draw falling streaks while it rains. Vanilla's own rain is cancelled along with the rest of
-             * its weather rendering, so without this the world darkens, wets and puddles under a storm
-             * with nothing visibly falling. Snow is not drawn: the streaks are water, not flakes, and
-             * the pass closes where the biome has no liquid precipitation or the eye is sheltered from
-             * the sky.
+             * Draw falling weather while it precipitates: streaks where the biome's precipitation is
+             * liquid, flakes where it freezes on the way down. Vanilla's own weather is cancelled along
+             * with the rest of its rendering, so without this a storm darkens, wets and puddles the world
+             * with nothing visibly falling. The pass closes where the biome never precipitates or the eye
+             * is sheltered from the sky, and the Nether and the End have no weather at all.
              */
             public static final BooleanSetting RAIN_STREAKS =
                     bool("caustica.rt.rainStreaks", "sky.rain-streaks", true);
             /**
-             * Drops in the field at full rain, over a disc about 22 blocks across around the player. What
-             * the setting buys is how dense the rain reads, not how far it reaches: the disc is fixed, so
-             * a low count is sparse rain in the same volume rather than rain confined to a smaller one.
+             * Drops in the field at full weather, over a disc about 22 blocks across around the player.
+             * What the setting buys is how dense the weather reads, not how far it reaches: the disc is
+             * fixed, so a low count is sparse rain in the same volume rather than rain confined to a
+             * smaller one. Snow draws this count at a multiple, because a flake is a far smaller mark on
+             * the screen than a streak.
              */
             public static final IntSetting RAIN_STREAK_DENSITY =
                     intAtLeast("caustica.rt.rainStreakDensity", "sky.rain-streak-density", 2000, 0);
             /**
              * Streak length in blocks: the motion blur a falling drop leaves over one frame. Longer
              * streaks read as heavier, faster rain; short ones read as a drizzle. Purely visual — the
-             * speed the drops fall at is not a setting.
+             * speed the drops fall at is not a setting. Snow ignores it: a flake is a body rather than a
+             * smear, so there is no length to draw.
              */
             public static final FloatSetting RAIN_STREAK_LENGTH =
                     clampedFloat("caustica.rt.rainStreakLength", "sky.rain-streak-length",
                             0.5f, 0.2f, 4.0f);
             /**
-             * How strongly the streaks read against the scene, 0..1. They are lit by the sky overhead, so
-             * the rain is brightest at noon and nearly vanishes into an overcast night; this dial is what
-             * makes that light visible at all, and 0 is the way to turn the streaks off without losing the
-             * rest of the weather.
+             * How strongly the drops read against the scene, 0..1. They are lit by the sky overhead, so
+             * the weather is brightest at noon and nearly vanishes into an overcast night; this dial is
+             * what makes that light visible at all, and 0 is the way to turn the field off without losing
+             * the rest of the weather.
              */
             public static final FloatSetting RAIN_STREAK_BRIGHTNESS =
                     clampedFloat("caustica.rt.rainStreakBrightness", "sky.rain-streak-brightness",
@@ -1510,7 +1238,9 @@ public final class CausticaConfig {
             /**
              * Streak width across the fall direction, in blocks. About a centimetre and a half is a little
              * over a pixel at the far edge of the drop disc; the shader widens anything narrower than a
-             * pixel back to its coverage, so this reads as the near-field thickness.
+             * pixel back to its coverage, so this reads as the near-field thickness. Snow scales its
+             * flake from the same value at a large multiple of it, since a flake drawn at a water drop's
+             * thickness would be sub-pixel everywhere.
              */
             public static final FloatSetting RAIN_STREAK_WIDTH =
                     clampedFloat("caustica.rt.rainStreakWidth", "sky.rain-streak-width",
@@ -1526,6 +1256,47 @@ public final class CausticaConfig {
             public static final FloatSetting RAIN_STREAK_WIND_ANGLE =
                     clampedFloat("caustica.rt.rainStreakWindAngle", "sky.rain-streak-wind-angle",
                             0.0f, 0.0f, 360.0f);
+
+            /**
+             * Snowflake diameter across its camera-facing quad, in blocks. A flake is a body rather than a
+             * smear, so this is the size of the whole mark: a few centimetres is a flake that still covers
+             * a couple of texels at the edge of the drop disc, and anything above about ten is a chunk of
+             * snow rather than a flake.
+             */
+            public static final FloatSetting SNOW_FLAKE_SIZE =
+                    clampedFloat("caustica.rt.snowFlakeSize", "sky.snow-flake-size",
+                            0.09f, 0.02f, 0.4f);
+            /**
+             * Flakes in the field at full weather, over the same disc the rain count uses. Snow wants a
+             * far higher count than rain for the same reading: a streak is long enough to be seen across
+             * the view, a flake past a few blocks is barely a texel.
+             */
+            public static final IntSetting SNOW_FLAKE_COUNT =
+                    intAtLeast("caustica.rt.snowFlakeCount", "sky.snow-flake-count", 2000, 0);
+            /**
+             * How fast a flake falls, in blocks per second. Snow is carried down by the air rather than
+             * dropped by gravity, so this is a fraction of the rain's fixed rate; at the rain's speed the
+             * field reads as a white blizzard.
+             */
+            public static final FloatSetting SNOW_FALL_SPEED =
+                    clampedFloat("caustica.rt.snowFallSpeed", "sky.snow-fall-speed",
+                            1.7f, 0.2f, 8.0f);
+            /**
+             * How far a flake wanders from its line of fall, in blocks. Each flake swings on its own slow
+             * orbit, and this is that orbit's radius: 0 drops every flake dead straight, which is what
+             * separates snow from gravel falling.
+             */
+            public static final FloatSetting SNOW_SWIRL =
+                    clampedFloat("caustica.rt.snowSwirl", "sky.snow-swirl",
+                            0.45f, 0.0f, 2.0f);
+            /**
+             * How strongly the flakes read against the scene, 0..1, on the same footing as the rain's
+             * brightness. A flake is lit by the sky overhead but has to be brighter than it to be seen
+             * at all: at the rain's level a white speck over a blue sky is a slightly different blue.
+             */
+            public static final FloatSetting SNOW_BRIGHTNESS =
+                    clampedFloat("caustica.rt.snowBrightness", "sky.snow-brightness",
+                            0.8f, 0.0f, 1.0f);
 
             /**
              * The exposure shift a storm asks for, in EV: how much darker the frame is <em>presented</em>
@@ -1573,9 +1344,60 @@ public final class CausticaConfig {
         }
 
         /**
-         * Distant Horizons LOD integration. When the DH mod is installed, its LOD columns are meshed as
-         * flat-colour boxes into the ray-traced scene beyond the traced terrain's edge, so the world does
-         * not end at the render distance. All of this is inert without DH present.
+         * Wind sway for the traced foliage. Three rules mark a block's geometry as swayable: thin upright
+         * vegetation whose model is made of vertical planes and which has no collision box — ferns,
+         * flowers, crops, sugar cane, vines — plus two whitelists that answer "moves anyway" where the
+         * shape test cannot see it: {@link net.minecraft.tags.BlockTags#LEAVES}, and short/tall grass,
+         * whose models are picked per position. A plant stores each marked vertex's height up its own
+         * plant as the bend weight, and its phase keyed to the block it stands on so its own cross planes
+         * lean together; a leaf block stores a weight of 1 and a phase keyed to the vertex, so a canopy
+         * deforms as one continuous field. A section's cutout triangles then live in their own acceleration
+         * structure so they can be rewritten without touching the world's static geometry; see
+         * {@code RtFoliageSway}.
+         */
+        public static final class Foliage {
+            public static final BooleanSetting SWAY_ENABLED =
+                    bool("caustica.rt.foliageSway", "foliage.sway", true);
+            /**
+             * Tip throw of the bend, in percent of a quarter block: 100 moves the top of a plant by
+             * 0.25 blocks at the peak of the gust. The weight ramps with height up the plant, so a
+             * crop's lower half barely moves; leaves take the full weight, because a leaf cube has to
+             * stay a cube or the canopy would crack open between blocks.
+             */
+            public static final FloatSetting SWAY_STRENGTH =
+                    clampedFloat("caustica.rt.foliageSwayStrength", "foliage.sway-strength", 0.4f, 0f, 1f);
+            /**
+             * Seconds for one full swing. A gust is one slow cycle with two faster ripples riding on
+             * it, so this is the period a plant visibly returns in; shorter reads as a stiffer breeze.
+             */
+            public static final FloatSetting SWAY_PERIOD =
+                    clampedFloat("caustica.rt.foliageSwayPeriod", "foliage.sway-period", 4.0f, 0.2f, 4f);
+            /**
+             * How far from the camera a section keeps its plants in motion, in blocks. Every section
+             * inside this radius rebuilds its foliage acceleration structure each frame, so this is
+             * the dial that costs frame time; past it the plants are the static geometry they were
+             * meshed as.
+             */
+            public static final IntSetting SWAY_RADIUS =
+                    clampedInt("caustica.rt.foliageSwayRadius", "foliage.sway-radius", 24, 0, 96);
+
+            private Foliage() {
+            }
+
+            /**
+             * The bend's peak throw in blocks for a fully weighted vertex, or zero when sway is switched
+             * off. Everything downstream treats a zero throw as "no wind": sections go back to the
+             * geometry they were meshed with and their motion lanes are cleared.
+             */
+            public static float swayThrow() {
+                return SWAY_ENABLED.value() ? SWAY_STRENGTH.value() * 0.25f : 0f;
+            }
+        }
+
+        /**
+         * Distant Horizons LOD integration. When the DH mod is installed, the far terrain it has already
+         * built is traced as its own exact rectangles, so the world does not end at the render distance.
+         * All of this is inert without DH present.
          */
         public static final class Dh {
             /**
@@ -1583,29 +1405,28 @@ public final class CausticaConfig {
              * here does nothing and the renderer behaves as if this group did not exist.
              */
             public static final BooleanSetting LOD_ENABLED =
-                    bool("caustica.rt.dhLod", "dh.lod", false);
+                    bool("caustica.rt.dhLod", "dh.lod", true);
             /**
-             * How far the LOD field extends from the player, in blocks. 0 follows Distant Horizons' own
-             * chunk render distance, so raising DH's slider extends the traced horizon with it. The
-             * outermost ring renders at 128-block cells regardless — past that the data is coarse enough
-             * that more distance buys atmosphere, not detail.
+             * How far the LOD field extends from the player, in blocks. 0 keeps every section DH still
+             * asks for, so raising DH's own render distance extends the traced horizon with it. A lower
+             * value stops admitting sections past that distance, which trades horizon for VRAM.
              */
             public static final IntSetting MAX_DISTANCE =
                     intAtLeast("caustica.rt.dhLodMaxDistance", "dh.lod-max-distance", 0, 0);
             /**
-             * Distant caves, village windows and lava sheets at night. DH reports a block-light level per
-             * column, which runs the same heuristic-emission curve the traced terrain uses; off leaves
-             * the far field unlit-by-emissives, which reads slightly flatter at night but never wrong.
+             * Distant lamps, windows and lava sheets at night. DH reports both a per-quad material class
+             * and a per-face block-light level; off drops both, which leaves the far field unlit by
+             * emissives — slightly flatter at night, but never wrong.
              */
             public static final BooleanSetting EMISSIVE =
                     bool("caustica.rt.dhLodEmissive", "dh.lod-emissive", true);
             /**
-             * Render-thread microseconds budgeted per frame for reading DH's LOD data (the queries hit
-             * DH's cache-backed database and cannot run off-thread). Lower values spread the initial
-             * fill over more frames; raise only if the horizon grows too slowly.
+             * Use DH's own block-ratio atlas so a far LOD face carries the block's texture instead of one
+             * average colour. Off keeps the flat colour; it is also the fallback when DH's atlas is
+             * unavailable for the installed version.
              */
-            public static final IntSetting FETCH_BUDGET_MICROS =
-                    intAtLeast("caustica.rt.dhLodFetchBudget", "dh.lod-fetch-budget", 2500, 0);
+            public static final BooleanSetting TEXTURES =
+                    bool("caustica.rt.dhLodTextures", "dh.lod-textures", true);
 
             private Dh() {
             }
@@ -1615,16 +1436,19 @@ public final class CausticaConfig {
         public static final class Lights {
             /**
              * RIS candidate count M per diffuse vertex. Read per frame from the push constants, so a
-             * change takes effect on the next frame — EXCEPT across zero: the terrain mesher stamps
-             * each section with its NEE-emitter membership at meshing time, so existing sections keep
-             * whatever they were stamped with until they are re-meshed. That is benign in both
-             * directions rather than a correctness bug: when the stamp and {@code ris-candidates}
-             * disagree, {@code gateEmitter} in indirect.rgen.slang is false, so the emitter's
-             * direct-hit emission term is gathered normally — the surface is lit either way, it just
-             * loses the RIS variance reduction on already-resident sections.
+             * change takes effect on the next frame — including from zero: every section carries its
+             * emitter records and NEE membership from the mesher, and the terrain publishes the light
+             * hierarchy only while this is above zero. Switching emitter NEE on therefore publishes the
+             * already-resident sections instead of waiting for them to be re-meshed.
              */
             public static final IntSetting RIS_CANDIDATES =
                     clampedInt("caustica.rt.risCandidates", "lights.ris-candidates", 0, 0, 16);
+            /**
+             * Emitters whose emissive footprint covers less than this fraction of their bounding rectangle
+             * stay out of the light list and are gathered only on path hits: a thin sprite texel smeared
+             * over a large rectangle would sample as a soft panel instead of a small bright one. Applied
+             * when a section's records are collected, so a change reaches a section on its next mesh.
+             */
             public static final FloatSetting MIN_FILL_RATIO =
                     finiteFloat("caustica.rt.lightMinFillRatio", "lights.min-fill-ratio", 0.0f);
             public static final BooleanSetting TEMPORAL_REUSE =
@@ -1637,7 +1461,16 @@ public final class CausticaConfig {
              * whether reuse pays for itself against a temporal upscaler.
              */
             public static final IntSetting TEMPORAL_HISTORY =
-                    clampedInt("caustica.rt.lightTemporalHistory", "lights.temporal-history", 64, 8, 256);
+                    clampedInt("caustica.rt.lightTemporalHistory", "lights.temporal-history", 24, 8, 256);
+            /**
+             * Replaces the spatial + two-layer temporal merge with a merge against this pixel's own
+             * previous reservoir only, keeping this frame's survivor and a fixed 8-sample ceiling. Exists
+             * as the simple reference the full merge can be judged against: nothing it produces depends on
+             * a neighbouring texel. Honoured only while {@link #TEMPORAL_REUSE} is on, and read from the
+             * frame flags, so it applies on the next frame.
+             */
+            public static final BooleanSetting SIMPLE_TEMPORAL_REUSE =
+                    bool("caustica.rt.simpleTemporalReuse", "lights.simple-temporal-reuse", false);
             /**
              * Vertices at or beyond this indirect depth stop tracing the emitter shadow ray and treat the
              * sample as unoccluded. 0 keeps every ray; each step trades occlusion accuracy in the dimmer
@@ -1646,6 +1479,73 @@ public final class CausticaConfig {
             public static final IntSetting SHADOW_SKIP_DEPTH =
                     clampedInt("caustica.rt.shadowSkipDepth", "lights.shadow-skip-depth", 0, 0, 16);
             /**
+             * Budget the emitter candidates by shading depth: the first shaded surface draws the full
+             * count, later surfaces a quarter of it, a path stops resampling emitters after the second
+             * shaded surface, and a light-grid cell that proposes no light span skips the walk and its
+             * shadow ray. Read from the frame flags, so it applies on the next frame. Off keeps a uniform
+             * batch at every shaded surface.
+             */
+            public static final BooleanSetting RIS_TIERED =
+                    bool("caustica.rt.risTiered", "lights.ris-tiered", false);
+            /**
+             * Keep the backup reservoir layer, whose only job is to spend a second shadow ray on a fully
+             * occluded primary. Off drops the layer, its keep stream, its history images and that ray.
+             * Read from the frame flags, so it applies on the next frame.
+             */
+            public static final BooleanSetting RIS_BACKUP_LAYER =
+                    bool("caustica.rt.risBackupLayer", "lights.ris-backup-layer", false);
+            /**
+             * NVIDIA RTXDI's ReSTIR DI stages resample and shade the direct light the emitters cast onto
+             * the visible surface, replacing this renderer's bounce-0 emitter RIS while it runs: its
+             * reservoirs carry RTXDI's own history encoding and temporal reprojection. The stages compile
+             * into a separate raygen, so a build without the RTXDI shader library silently keeps the
+             * built-in estimator, and toggling this applies on the next frame.
+             */
+            public static final BooleanSetting RTXDI_DI =
+                    bool("caustica.rt.rtxdi", "rtxdi.enabled", true);
+            /**
+             * Emitter candidates per pixel for the RTXDI initial reservoir. They are drawn from the same
+             * section light grid and global alias table the built-in emitter RIS uses, so this trades
+             * shadow rays for variance exactly like lights.ris-candidates does; the temporal and spatial
+             * stages then amortise whatever survives across frames.
+             */
+            public static final IntSetting RTXDI_SAMPLES =
+                    clampedInt("caustica.rt.rtxdiSamples", "rtxdi.samples", 12, 1, 32);
+            /**
+             * Replace the emitter sampler's two static distributions (the global power alias table and the
+             * per-section distance-weighted one) with NEE-AT's baked pair: a global distribution over every
+             * emitter that blends emitted power with the feedback lights accumulated on screen, and a
+             * per-screen-tile distribution over the emitters that lit that tile last frame.
+             *
+             * <p>Only where candidates come from changes. The candidate is still weighted by the probability
+             * the sampler reports for it, so the reservoir's estimate, its temporal and spatial reuse and
+             * its shadow-ray shading are the same estimator as before. The distributions are rebuilt on the
+             * GPU once per frame from the previous frame's results, so a change applies on the next frame
+             * and needs no rebuild of the light hierarchy.
+             *
+             * <p>Requires {@link #RIS_CANDIDATES} above zero: NEE-AT changes that sampler's distributions,
+             * it does not add a second one. Mutually exclusive with {@link #RTXDI_DI}, which owns the same
+             * bounce-0 emitter term through its own raygen.
+             */
+            public static final BooleanSetting NEE_AT =
+                    bool("caustica.rt.neeAt", "lights.nee-at", false);
+            /**
+             * Let NEE-AT sample the screen-tile distributions, not only the global one. The tiles are what
+             * make the sampler propose lights that are local in the image rather than local in the world,
+             * which is where most of its benefit comes from; off leaves the global distribution alone and
+             * exists to separate that benefit from the cost of building the tiles.
+             */
+            public static final BooleanSetting NEE_AT_LOCAL =
+                    bool("caustica.rt.neeAtLocal", "lights.nee-at-local", true);
+            /**
+             * How far the baked distributions follow the measured feedback instead of the emitter-power
+             * prior, in percent. At 0 every distribution is the static power distribution and only the
+             * tile membership of the local CDF differs from the built-in sampler; at 100 it follows
+             * feedback alone, which converges faster but can over-commit to what one frame happened to see.
+             */
+            public static final IntSetting NEE_AT_FEEDBACK =
+                    clampedInt("caustica.rt.neeAtFeedback", "lights.nee-at-feedback", 65, 0, 100);
+            /**
              * Trace the indirect path for a subset of pixels and rebuild the full-resolution image with a
              * depth-aware upsample. 0 traces every pixel; 2 traces one pixel per 2x2 block; 3 traces two of
              * every three pixels per axis. The guides stay full resolution, so the upscaler still
@@ -1653,6 +1553,15 @@ public final class CausticaConfig {
              */
             public static final IntSetting INDIRECT_SUBSAMPLE =
                     clampedInt("caustica.rt.indirectSubsample", "lights.indirect-subsample", 0, 0, 3);
+            /**
+             * Per-pixel adaptive samples for the indirect path. 0 keeps the composite spp; a positive cap
+             * lets a pixel whose bounce-0 reservoir ended fully occluded climb one sample per frame up to
+             * this many, and lets a pixel whose reservoir found light decay back to the base count. The
+             * trigger is the same failure the backup layer is there to cover, so the extra samples buy
+             * variance reduction exactly where the single-sample estimate is weakest.
+             */
+            public static final IntSetting ADAPTIVE_SPP =
+                    clampedInt("caustica.rt.adaptiveSpp", "lights.adaptive-spp", 0, 0, 8);
             /**
              * Serve the indirect walk's second and later bounces from the camera-centred probe radiance
              * grid instead of tracing them. The probes are refreshed from the previous frame's visible
@@ -1684,7 +1593,7 @@ public final class CausticaConfig {
              * Primary rays never include it in first person either way.
              */
             public static final BooleanSetting SELF_ENABLED =
-                    bool("caustica.rt.traceSelf", "entities.trace-self.enabled", false);
+                    bool("caustica.rt.traceSelf", "entities.trace-self.enabled", true);
             /** Debug-only: render each model submission twice and require bitwise-identical CPU captures. */
             public static final BooleanSetting CAPTURE_PARITY =
                     bool("caustica.rt.entityCaptureParity", "entities.debug.capture-parity", false);
@@ -2353,17 +2262,18 @@ public final class CausticaConfig {
              * gliding in from nothing.
              */
             public static final FloatSetting RACK_SECONDS =
-                    clampedFloat("caustica.rt.dof.rackSeconds", "dof.rack-time", 0.02f, 0.02f, 1.0f);
+                    clampedFloat("caustica.rt.dof.rackSeconds", "dof.rack-time", 0.2f, 0.02f, 1.0f);
 
             /**
              * The lens's radius in blocks. One number sets how wide the lens opens: a surface at range
              * spreads over radius / range of the frame's tangent span, so the focal plane is the only
              * place that stays sharp and everything else softens by its distance from the lens rather than
-             * from that plane. 0.04 is a 4 cm lens — a few pixels of veil on the horizon at an eight-block
-             * focus. 0 is a pinhole camera and the frame is as sharp as it was without the feature.
+             * from that plane. 0.10 is a 10 cm lens: at an eight-block focus the horizon carries a
+             * wide veil and a wall within a block of the eye dissolves. 0 is a pinhole camera and the
+             * frame is as sharp as it was without the feature.
              */
             public static final FloatSetting APERTURE =
-                    clampedFloat("caustica.rt.dof.aperture", "dof.aperture", 0.04f, 0.0f, 0.10f);
+                    clampedFloat("caustica.rt.dof.aperture", "dof.aperture", 0.1f, 0.0f, 0.10f);
 
             /**
              * Whether the lens's blur is capped at all. Off leaves the dial as the only control, which is
@@ -2478,7 +2388,7 @@ public final class CausticaConfig {
              * reconstructed it, which is the reference to compare against.
              */
             public static final BooleanSetting ENABLED =
-                    bool("caustica.rt.sharpen.enabled", "sharpen.enabled", false);
+                    bool("caustica.rt.sharpen.enabled", "sharpen.enabled", true);
 
             /**
              * How much of the high-pass term is added back. 0.00 is a straight copy, 1.00 is a plain unsharp
@@ -2537,7 +2447,7 @@ public final class CausticaConfig {
              * automatically, and a fullscreen run keeps the display's own size.
              */
             public static final BooleanSetting RESOLUTION_SWITCH =
-                    bool("caustica.rt.still.resolutionSwitch", "still.resolution-switch", true);
+                    bool("caustica.rt.still.resolutionSwitch", "still.resolution-switch", false);
             /** Window width a run switches to, in screen pixels; 0 keeps the current width. */
             public static final IntSetting WIDTH =
                     clampedInt("caustica.rt.still.width", "still.width", 3840, 0, 7680);

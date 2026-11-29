@@ -1,4 +1,8 @@
-# BetterCaustica
+<br><br>
+
+<h1 align = "center">BetterCaustica</h1>
+
+<p align = "center">光线追踪渲染器</p>
 
 [English](README.md) | 简体中文
 
@@ -9,20 +13,20 @@ BetterCaustica 是 [ComfyFluffy](https://github.com/ComfyFluffy) 的
 
 两者都处于早期阶段：请预期 bug、缺失的视觉效果，以及渲染器开发期间频繁的变动。
 
-![Caustica 光线追踪的 Minecraft 场景](docs/gallery/2026-10-01_00.38.05.jpg)
+![Caustica 光线追踪的 Minecraft 场景](docs/gallery/2026-11-28_13.48.18.png)
 
 ## 本分支新增内容
 
 由 island_i 维护。在上游 Caustica 的基础上：
 
-- 体积雾与四层程序化云层（低层积云、高耸积云、高层云与卷曲扭曲的卷云），
-  带异质体积噪声、随天气增厚、出散射与体积质量预设
+- 从 Caustica Horizon 移植的 ITRP 风格云层：沿高度剖面步进的积云、按视线方向索引的边缘
+  侵蚀、朝向太阳的 Beer 透射率、随雨闭合，以及所有直接光站点共用的一层解析云影
 - 画进光追画面的雨丝，含天气压暗、随雨浸润并在雨停后缓慢变干的表面，
   以及平坦地面上的积水
-- 按通道吸收的水体介质，水下太阳光束跑在同一套散射上
+- 按通道吸收、并自带散射光的水体介质
 - Distant Horizons LOD：把 DH 的远方地形网格化进光追场景，地平线因此跟随
   DH 的渲染距离而不是原版的
-- 独立于体积雾的太阳光束（丁达尔光），并带独立的水下光束控制（默认关闭以节省帧时间）
+- 团雾层（"云海"）与均匀高度雾：每段路径只取一个随机散射点，均由当帧天空照亮
 - 锐化与镜头光晕后期效果
 - 面向 LabPBR 高度图的视差样式（锐利/平滑）与视差自阴影
 - DLSS-RR 透明层与引导缓冲修复、实体纹理修复，以及受伤/生成闪光叠加层
@@ -32,10 +36,8 @@ BetterCaustica 是 [ComfyFluffy](https://github.com/ComfyFluffy) 的
 - 简体中文与繁体中文选项翻译
 - Mod Menu 与 Sodium Config API 设置入口
 - 游戏内光线追踪开关（默认 F9）
-- 累积静帧渲染（默认 F10）：把正在查看的若干帧平均成一张 PNG，游戏继续运行
-  ——可以无限累积、可用自己的分辨率、可降噪——DLSS-RR 与帧生成保持原样
+- 累积静帧渲染（默认 F10）：把正在查看的若干帧平均成一张 PNG，游戏继续运行，推荐关闭 DLSS 降噪使用
 - 间接光的辐照度缓存与间接光降采样，两者默认关闭
-- 把光追通道的世界矩阵转交给 Xaero 小地图的路径点标记
 
 光线追踪核心、DLSS 支持与 ACES HDR 管线来自上游。
 
@@ -55,7 +57,7 @@ BetterCaustica 是 [ComfyFluffy](https://github.com/ComfyFluffy) 的
 ## 功能
 
 - Vulkan 硬件路径追踪世界渲染
-- 体积雾、程序化体积云、水体介质与晴空/水下太阳光束
+- 云层（步进体积）、团雾层与高度雾、水体介质
 - 雨丝、天气压暗、随雨浸润并缓慢变干的表面与积水
 - 作为 LOD 几何网格化进光追场景的 Distant Horizons 远方地形
 - 后期效果：锐化、镜头光晕、泛光强度与 AgX 色调控制
@@ -140,8 +142,8 @@ Caustica 的项目自有源代码与文档采用 GNU Lesser General Public Licen
 
 ## TODO 列表
 
-- [ ] 下界/末地天空与天气
-- [x] 体积雾与体积云（本分支）
+- [x] 下界/末地天空与天气
+- [x] 雾与云（本分支，移植自 Caustica Horizon）
 - [ ] 面向非 NVIDIA GPU 的 NRD 降噪
 - [x] 面向非 NVIDIA GPU 的 FSR 帧生成（本分支）
 - [x] LOD（本分支）

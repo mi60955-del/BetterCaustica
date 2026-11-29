@@ -245,6 +245,7 @@ abstract class GenerateShaderRecords extends DefaultTask {
             ["dofPostRecombinePushProbe", "DofPostRecombinePush", "DofPostRecombinePushData"],
             ["rainPushProbe", "RainPush", "RainPushData"],
             ["pushAddrLayoutProbe", "PushAddr", "PushAddrData"],
+            ["neeAtBakePushProbe", "NeeAtBakePush", "NeeAtBakePushData"],
     ]
 
     // NOT private: Gradle decorates this abstract task with a generated subclass, and Groovy's
@@ -306,6 +307,14 @@ abstract class GenerateShaderRecords extends DefaultTask {
         Map exposureStateType = exposureStateProbeArray.type.elementType as Map
         int exposureStateByteSize = exposureStateProbeArray.type.uniformStride as int
 
+        def neeAtStateParameter = reflection.parameters.find { it.name == "neeAtStateLayoutProbe" }
+        def neeAtStateProbeArray = neeAtStateParameter?.type?.resultType?.fields?.find { it.name == "values" }
+        if (neeAtStateProbeArray?.type?.kind != "array" || neeAtStateProbeArray.type.elementType?.name != "NeeAtState") {
+            throw new GradleException("unexpected NeeAtState reflection probe shape")
+        }
+        Map neeAtStateType = neeAtStateProbeArray.type.elementType as Map
+        int neeAtStateByteSize = neeAtStateProbeArray.type.uniformStride as int
+
         def generatedRoot = outDir.get().asFile
         if (generatedRoot.exists() && !generatedRoot.deleteDir()) {
             throw new GradleException("failed to clear generated shader record sources under ${generatedRoot}")
@@ -318,6 +327,8 @@ abstract class GenerateShaderRecords extends DefaultTask {
                 generateJava(materialHeaderType, materialHeaderByteSize, "MaterialHeaderData"), "UTF-8")
         new File(packageDir, "ExposureStateData.java").setText(
                 generateJava(exposureStateType, exposureStateByteSize, "ExposureStateData", true), "UTF-8")
+        new File(packageDir, "NeeAtStateData.java").setText(
+                generateJava(neeAtStateType, neeAtStateByteSize, "NeeAtStateData"), "UTF-8")
 
         PUSH_CONSTANT_PROBES.each { probeName, structName, className ->
             Map type = extractPushConstantType(reflection, probeName, structName)

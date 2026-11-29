@@ -42,9 +42,11 @@ import static org.lwjgl.vulkan.KHRAccelerationStructure.VK_STRUCTURE_TYPE_WRITE_
 import static org.lwjgl.vulkan.KHRRayTracingPipeline.VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR;
 import static org.lwjgl.vulkan.KHRRayTracingPipeline.VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR;
 import static org.lwjgl.vulkan.KHRRayTracingPipeline.VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR;
+import static org.lwjgl.vulkan.KHRRayTracingPipeline.VK_RAY_TRACING_SHADER_GROUP_TYPE_PROCEDURAL_HIT_GROUP_KHR;
 import static org.lwjgl.vulkan.KHRRayTracingPipeline.VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR;
 import static org.lwjgl.vulkan.KHRRayTracingPipeline.VK_SHADER_STAGE_ANY_HIT_BIT_KHR;
 import static org.lwjgl.vulkan.KHRRayTracingPipeline.VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR;
+import static org.lwjgl.vulkan.KHRRayTracingPipeline.VK_SHADER_STAGE_INTERSECTION_BIT_KHR;
 import static org.lwjgl.vulkan.KHRRayTracingPipeline.VK_SHADER_STAGE_MISS_BIT_KHR;
 import static org.lwjgl.vulkan.KHRRayTracingPipeline.VK_SHADER_STAGE_RAYGEN_BIT_KHR;
 import static org.lwjgl.vulkan.KHRRayTracingPipeline.VK_SHADER_UNUSED_KHR;
@@ -203,6 +205,14 @@ public final class RtPipeline {
             binds.get(WORLD_RESERVOIR_SAMPLE_CUR).binding(WORLD_RESERVOIR_SAMPLE_CUR)
                     .descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
                     .descriptorCount(1).stageFlags(VK_SHADER_STAGE_RAYGEN_BIT_KHR);
+            // The backup layer's pair. Same type and stage as the primary's: it is the same merge, on a
+            // second survivor, and it advances on the same ping-pong step.
+            for (int binding : new int[]{WORLD_RESERVOIR_BACKUP_PREV, WORLD_RESERVOIR_BACKUP_CUR,
+                    WORLD_RESERVOIR_BACKUP_SAMPLE_PREV, WORLD_RESERVOIR_BACKUP_SAMPLE_CUR}) {
+                binds.get(binding).binding(binding)
+                        .descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
+                        .descriptorCount(1).stageFlags(VK_SHADER_STAGE_RAYGEN_BIT_KHR);
+            }
             // The half-resolution indirect pair: the indirect raygen writes both, the upsample raygen
             // reads both. Raygen stage only — no miss or hit shader touches them.
             binds.get(WORLD_INDIRECT_HALF).binding(WORLD_INDIRECT_HALF)
@@ -217,14 +227,16 @@ public final class RtPipeline {
             binds.get(WORLD_VOLUME_DEBUG).binding(WORLD_VOLUME_DEBUG)
                     .descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
                     .descriptorCount(1).stageFlags(VK_SHADER_STAGE_RAYGEN_BIT_KHR);
-            // The cloud shape atlas: sampled by the miss shader (the sky's cloud decks) and by the
-            // raygen (the NEE shadow probes, the fog sun legs, the debug views). Without this entry
-            // the layout's binding 19 is an empty slot the shaders still statically reference — the
+            // The marched cloud deck's noise: two sampled 3D images, read by the miss shader (the
+            // volumetric deck) and by the raygen (the deck's ground-shadow field). Without these
+            // entries their bindings are empty slots the shaders still statically reference — the
             // same undefined-descriptor device fault binding 17's entry documents above.
-            binds.get(WORLD_CLOUD_NOISE).binding(WORLD_CLOUD_NOISE)
-                    .descriptorType(VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
-                    .descriptorCount(1)
-                    .stageFlags(VK_SHADER_STAGE_MISS_BIT_KHR | VK_SHADER_STAGE_RAYGEN_BIT_KHR);
+            for (int binding : new int[]{WORLD_ITRP_VOLUME_SHAPE_NOISE, WORLD_ITRP_VOLUME_DETAIL_NOISE}) {
+                binds.get(binding).binding(binding)
+                        .descriptorType(VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+                        .descriptorCount(1)
+                        .stageFlags(VK_SHADER_STAGE_MISS_BIT_KHR | VK_SHADER_STAGE_RAYGEN_BIT_KHR);
+            }
             // The lens ceiling's per-pixel view depth, both sides of its ping-pong. Raygen-stage only:
             // the primary pass reads last frame's distance and writes this frame's, and nothing else
             // samples either image.
@@ -331,7 +343,14 @@ public final class RtPipeline {
             int hitGroupIdx = raygenCount + missCount;
             int chitStage = raygenCount + missCount;
             int ahitStage = chitStage + 1;
-            int stageCount = raygenCount + missCount + 1 + (hasAhit ? 1 : 0);
+            // Procedural Distant Horizons stages follow the triangle ones: the LOD rectangles are AABB
+            // geometry, so their hit group needs an intersection shader of its own. Absent any-hit support
+            // the DH groups are not created either, which is consistent — DH instances name SBT_DH_OFFSET
+            // and a pipeline without a usable record there cannot trace them.
+            int dhChitStage = ahitStage + 1;
+            int dhAhitStage = ahitStage + 2;
+            int dhIntersectStage = ahitStage + 3;
+            int stageCount = raygenCount + missCount + 1 + (hasAhit ? 4 : 0);
             long[] mGen = new long[raygenCount];
             for (int g = 0; g < raygenCount; g++) {
                 mGen[g] = loadModule(vk, stack, rgen[g]);
@@ -348,7 +367,10 @@ public final class RtPipeline {
             if (hasAhit) {
                 RtDebugLabels.name(ctx, VK10.VK_OBJECT_TYPE_SHADER_MODULE, mAhit, label + " " + rahit);
             }
-            modules = new long[raygenCount + missCount + 1 + (hasAhit ? 1 : 0)];
+            long mDhHit = hasAhit ? loadModule(vk, stack, "dh.rchit.spv") : 0L;
+            long mDhAhit = hasAhit ? loadModule(vk, stack, "dh.rahit.spv") : 0L;
+            long mDhIntersect = hasAhit ? loadModule(vk, stack, "dh.rint.spv") : 0L;
+            modules = new long[raygenCount + missCount + 1 + (hasAhit ? 4 : 0)];
             int moduleIndex = 0;
             for (int g = 0; g < raygenCount; g++) {
                 modules[moduleIndex++] = mGen[g];
@@ -358,7 +380,10 @@ public final class RtPipeline {
             }
             modules[moduleIndex++] = mHit;
             if (hasAhit) {
-                modules[moduleIndex] = mAhit;
+                modules[moduleIndex++] = mAhit;
+                modules[moduleIndex++] = mDhHit;
+                modules[moduleIndex++] = mDhAhit;
+                modules[moduleIndex] = mDhIntersect;
             }
             ByteBuffer entry = stack.UTF8("main");
             VkPipelineShaderStageCreateInfo.Buffer stages = VkPipelineShaderStageCreateInfo.calloc(stageCount, stack);
@@ -371,6 +396,9 @@ public final class RtPipeline {
             stages.get(chitStage).sType$Default().stage(VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR).module(mHit).pName(entry);
             if (hasAhit) {
                 stages.get(ahitStage).sType$Default().stage(VK_SHADER_STAGE_ANY_HIT_BIT_KHR).module(mAhit).pName(entry);
+                stages.get(dhChitStage).sType$Default().stage(VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR).module(mDhHit).pName(entry);
+                stages.get(dhAhitStage).sType$Default().stage(VK_SHADER_STAGE_ANY_HIT_BIT_KHR).module(mDhAhit).pName(entry);
+                stages.get(dhIntersectStage).sType$Default().stage(VK_SHADER_STAGE_INTERSECTION_BIT_KHR).module(mDhIntersect).pName(entry);
             }
 
             VkRayTracingShaderGroupCreateInfoKHR.Buffer groups = VkRayTracingShaderGroupCreateInfoKHR.calloc(groupCount, stack);
@@ -383,10 +411,15 @@ public final class RtPipeline {
                         .generalShader(raygenCount + m).closestHitShader(VK_SHADER_UNUSED_KHR).anyHitShader(VK_SHADER_UNUSED_KHR).intersectionShader(VK_SHADER_UNUSED_KHR);
             }
             for (int h = 0; h < hitGroupCount; h++) {
-                groups.get(hitGroupIdx + h).sType$Default().type(VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR)
-                        .generalShader(VK_SHADER_UNUSED_KHR).closestHitShader(chitStage)
-                        .anyHitShader(hasAhit && hitGroupUsesAnyHit(h) ? ahitStage : VK_SHADER_UNUSED_KHR)
-                        .intersectionShader(VK_SHADER_UNUSED_KHR);
+                boolean dh = hasAhit && h >= RtAccel.SBT_DH_OFFSET;
+                groups.get(hitGroupIdx + h).sType$Default()
+                        .type(dh ? VK_RAY_TRACING_SHADER_GROUP_TYPE_PROCEDURAL_HIT_GROUP_KHR
+                                : VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR)
+                        .generalShader(VK_SHADER_UNUSED_KHR)
+                        .closestHitShader(dh ? dhChitStage : chitStage)
+                        .anyHitShader(dh ? dhAhitStage
+                                : hasAhit && hitGroupUsesAnyHit(h) ? ahitStage : VK_SHADER_UNUSED_KHR)
+                        .intersectionShader(dh ? dhIntersectStage : VK_SHADER_UNUSED_KHR);
             }
 
             VkRayTracingPipelineCreateInfoKHR.Buffer rtpci = VkRayTracingPipelineCreateInfoKHR.calloc(1, stack);
@@ -518,15 +551,21 @@ public final class RtPipeline {
     }
 
     /**
-     * Point the temporal reservoir ping-pong at this frame's images. The weight pair and the (s,t)
-     * companion pair are both written every frame the indirect raygen runs, so all four views must be
-     * rebound as a unit — a half-advanced pair would pair a sample with another frame's weight.
+     * Point the temporal reservoir ping-pong at this frame's images. Both layers and their (s,t)
+     * companions are written every frame the indirect raygen runs, so all eight views must be rebound as a
+     * unit — a half-advanced pair would pair a sample with another frame's weight.
      */
-    public void setReservoirImages(long prevView, long curView, long samplePrevView, long sampleCurView) {
+    public void setReservoirImages(long prevView, long curView, long samplePrevView, long sampleCurView,
+                                   long backupPrevView, long backupCurView, long backupSamplePrevView,
+                                   long backupSampleCurView) {
         writeStorageImage(WORLD_RESERVOIR_PREV, prevView);
         writeStorageImage(WORLD_RESERVOIR_CUR, curView);
         writeStorageImage(WORLD_RESERVOIR_SAMPLE_PREV, samplePrevView);
         writeStorageImage(WORLD_RESERVOIR_SAMPLE_CUR, sampleCurView);
+        writeStorageImage(WORLD_RESERVOIR_BACKUP_PREV, backupPrevView);
+        writeStorageImage(WORLD_RESERVOIR_BACKUP_CUR, backupCurView);
+        writeStorageImage(WORLD_RESERVOIR_BACKUP_SAMPLE_PREV, backupSamplePrevView);
+        writeStorageImage(WORLD_RESERVOIR_BACKUP_SAMPLE_CUR, backupSampleCurView);
     }
 
     /** Bind the half-resolution indirect radiance and depth images. */
@@ -591,9 +630,10 @@ public final class RtPipeline {
     }
 
 
-    /** Bind the procedural cloud stack's shape atlas (one wrapping, mip-mapped 2D image). */
-    public void setCloudNoiseTexture(long imageView, long sampler) {
-        writeAtlasBinding(WORLD_CLOUD_NOISE, imageView, sampler);
+    /** Bind the marched cloud deck's noise volumes (shape 64^3, detail 32^3; repeat + trilinear). */
+    public void setItrpVolumeNoise(long shapeView, long shapeSampler, long detailView, long detailSampler) {
+        writeAtlasBinding(WORLD_ITRP_VOLUME_SHAPE_NOISE, shapeView, shapeSampler);
+        writeAtlasBinding(WORLD_ITRP_VOLUME_DETAIL_NOISE, detailView, detailSampler);
     }
 
     /** Bind this frame's atmosphere LUTs (see {@link RtSkyLut}); both share the LUT's own sampler. */

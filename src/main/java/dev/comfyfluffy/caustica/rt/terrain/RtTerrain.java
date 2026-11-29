@@ -109,7 +109,6 @@ public final class RtTerrain {
         return CausticaConfig.Rt.Terrain.MAX_INFLIGHT_SECTIONS.value();
     }
 
-    private static final int SECTION_ENTRY_BYTES = 32; // {u64 primAddr, u64 uvAddr, u32 triBase[4]}
     private static final long NO_TESS_TOKEN = Long.MIN_VALUE;
     private static final int NO_MISSING_INDEX = -1;
     private static final long NO_DIRTY_GROUP = 0L;
@@ -190,6 +189,16 @@ public final class RtTerrain {
     // Light generation the last traced frame used, so a translation table is consumed once per republish.
     private long lastTracedLightGeneration = -1L;
     private boolean lightHierarchyDirty;
+    /**
+     * Whether the published light hierarchy is being kept current, mirroring
+     * {@code lights.ris-candidates > 0}: the shader samples the buffer only when the candidate count is
+     * above zero, so a frame with emitter NEE off must not pay for hierarchy builds and uploads. The
+     * per-section records stay resident either way, which is what lets the switch take effect on the
+     * next pass rather than on the next block edit.
+     */
+    private boolean lightHierarchyActive;
+    /** Whether the published generation carries the CPU-built alias tables (false while NEE-AT owns it). */
+    private boolean lightAliasesBuilt = true;
     private long lastLightHierarchyRequestNanos;
     private boolean windowValid;
     private int windowPcx;
@@ -200,6 +209,8 @@ public final class RtTerrain {
     // When the last streaming pass ran on a render frame — the tick fallback watches this (see
     // STREAM_FALLBACK_AFTER_NANOS).
     private long lastFrameStreamNanos;
+    /** Per-frame wind for the sections' cutout geometry; each section's ring slots own their structures. */
+    private final RtFoliageSway foliageSway = new RtFoliageSway();
 
     private RtTerrain() {
         missingIndex.defaultReturnValue(NO_MISSING_INDEX);
@@ -266,9 +277,24 @@ public final class RtTerrain {
         return table.instances;
     }
 
-    /** The shared section table; {@link RtDhLodScene} publishes its LOD regions into it. */
-    static RtSectionTable accessSectionTable() {
-        return INSTANCE.table;
+    /**
+     * Bend this frame's plants and hand back the acceleration-structure operations that put them in the
+     * traced scene. Must run before the frame's TLAS is prepared, since it rewrites the instance addresses
+     * the TLAS copies.
+     */
+    public List<RtAccel.PreparedBlas> prepareFoliageSway(RtContext ctx, float camX, float camY, float camZ,
+                                                        float timeSeconds) {
+        List<RtAccel.PreparedBlas> builds = foliageSway.prepare(ctx, table, camX, camY, camZ, timeSeconds,
+                CausticaConfig.Rt.Foliage.swayThrow(), CausticaConfig.Rt.Foliage.SWAY_PERIOD.value(),
+                CausticaConfig.Rt.Foliage.SWAY_RADIUS.value());
+        // The ring slots a hit shader reads its motion vector from were just repointed in the mapped table.
+        table.flushWrites();
+        return builds;
+    }
+
+    /** Retire the frame's transient foliage build scratch once its graphics work has completed. */
+    public void markFoliageSwayUse(RtContext ctx, RtGpuExecutor.GraphicsUse use) {
+        foliageSway.markGraphicsUse(ctx, use);
     }
 
     /** Current rebase origin, for instance transforms built outside {@link #applyBuildChanges}. */
@@ -301,6 +327,15 @@ public final class RtTerrain {
 
     public long lightLocalAliasBufferAddress() {
         return lightGrid.published().localAliasAddress();
+    }
+
+    /**
+     * Whether the published light tables carry the pick tables a shader draws candidates from. A
+     * generation built while NEE-AT owns direct light has none, and its alias regions have zero
+     * length, so a shader that walked them would read the neighbouring region instead.
+     */
+    public boolean lightAliasesPresent() {
+        return lightGrid.published().aliasesPresent();
     }
 
     /** previous-frame light index -> current-frame index table, or 0 while nothing is published. */
@@ -395,7 +430,6 @@ public final class RtTerrain {
     }
 
     public static void shutdown(RtContext ctx) {
-        RtDhLodScene.shutdownNow(ctx);
         INSTANCE.clear(ctx, true);
     }
 
@@ -454,7 +488,6 @@ public final class RtTerrain {
                 // LOD residency shares this table, and the world-exit clear drops the table's instance and
                 // slot lists wholesale. Unpublish the LOD regions first so their removal still walks a
                 // consistent list.
-                RtDhLodScene.clearNow(ctx);
                 clear(ctx, false);
                 noWorldClearApplied = true;
             }
@@ -473,7 +506,6 @@ public final class RtTerrain {
         if (fullClearRequested) {
             fullClearRequested = false;
             clear(ctx, false);
-            RtDhLodScene.clearNow(ctx);
         }
 
         int pbx = mc.player.getBlockX();
@@ -538,6 +570,7 @@ public final class RtTerrain {
         if (level == null || mc.player == null) {
             return;
         }
+        syncLightHierarchyGate();
         if (reextract.isEmpty() && missing.isEmpty()
                 && completedBuilds.isEmpty()
                 && !lightGrid.hasCompletions()
@@ -1220,15 +1253,21 @@ public final class RtTerrain {
     }
 
     /** Build a terrain BLAS and optionally compact-copy it before publication. */
+    /** Every BLAS one section build records: the static world, then its cutout geometry when it has any. */
+    private static List<RtAccel.PreparedBlas> buildOps(PreparedSection prepared) {
+        return prepared.foliage() == null ? List.of(prepared.blas())
+                : List.of(prepared.blas(), prepared.foliage().blas());
+    }
+
     private void submitTerrainBuild(RtContext ctx, SectionTask task, PreparedSection prepared) {
         ctx.gpuExecutor().submit(
                 () -> !isTaskCurrent(task),
                 cmd -> {
                     RtSectionBuilder.recordUpload(cmd, prepared);
-                    RtAccel.recordBlasBuilds(ctx, cmd, List.of(prepared.blas()));
+                    RtAccel.recordBlasBuilds(ctx, cmd, buildOps(prepared));
                 },
                 () -> {
-                    RtAccel.freeBlasScratch(List.of(prepared.blas()));
+                    RtAccel.freeBlasScratch(buildOps(prepared));
                     prepared.releaseUpload();
                 },
                 (build, failure) -> {
@@ -1589,7 +1628,7 @@ public final class RtTerrain {
 
         for (PreparedSection ps : prepared) {
             SectionGeom g = new SectionGeom(ps.key(), ps.uvs(), ps.material(),
-                    ps.blas().accel, ps.triBase(), ps.sx(), ps.sy(), ps.sz(), ps.lights());
+                    ps.blas().accel, ps.foliage(), ps.triBase(), ps.sx(), ps.sy(), ps.sz(), ps.lights());
             if (!desired.contains(ps.key())) {
                 // Left the window while its batched BLAS build was in flight (window sync keeps running
                 // during builds). Never published — retire the fresh, unreferenced geometry.
@@ -1602,10 +1641,25 @@ public final class RtTerrain {
             if (prev != null && prev.slot >= 0) {
                 g.slot = prev.slot;
                 g.instanceIndex = prev.instanceIndex;
+                g.swayActive = false;
                 table.slots.set(g.slot, g);
                 resident.put(ps.key(), g);
                 table.write(g);
                 table.instanceList.set(g.instanceIndex, table.instanceFor(g, baseX, baseY, baseZ));
+                if (g.foliage != null) {
+                    if (prev.foliageInstanceIndex >= 0) {
+                        // The replacement keeps the slot's instance; only its acceleration structure moved.
+                        g.foliageInstanceIndex = prev.foliageInstanceIndex;
+                        table.setFoliageAddress(g, g.foliageAddress);
+                    } else {
+                        g.foliageInstanceIndex = table.foliageInstances.size();
+                        table.foliageInstances.add(table.foliageInstanceFor(g, baseX, baseY, baseZ));
+                    }
+                } else if (prev.foliageInstanceIndex >= 0) {
+                    // The rebuilt section has no cutout geometry at all: its old instance would still
+                    // reference the structure retired just below.
+                    table.dropFoliageInstance(prev);
+                }
                 retire(ctx, lastGraphicsUse, List.of(prev));
             } else {
                 g.slot = table.allocateSlot();
@@ -1614,6 +1668,10 @@ public final class RtTerrain {
                 resident.put(ps.key(), g);
                 table.write(g);
                 table.instanceList.add(table.instanceFor(g, baseX, baseY, baseZ));
+                if (g.foliage != null) {
+                    g.foliageInstanceIndex = table.foliageInstances.size();
+                    table.foliageInstances.add(table.foliageInstanceFor(g, baseX, baseY, baseZ));
+                }
             }
             if (sectionLightsChanged || prev == null) updateLightSection(g);
             published.add(ps.key());
@@ -1621,9 +1679,7 @@ public final class RtTerrain {
         }
         table.flushWrites();
 
-        // LOD residency shares this table; its regions must survive this transient-empty reset, so the
-        // reset only runs when BOTH pipelines are empty (the reset zeroes slot/instance indices).
-        if (resident.isEmpty() && !RtDhLodScene.hasResidentGeometry()) {
+        if (resident.isEmpty()) {
             Generation emptyGeneration = table.detachGeneration();
             if (emptyGeneration != null) {
                 retireGeneration(ctx, lastGraphicsUse, emptyGeneration);
@@ -1632,6 +1688,7 @@ public final class RtTerrain {
             table.freeSlots.clear();
             table.slots.clear();
             table.instanceList.clear();
+            table.foliageInstances.clear();
             table.instances = null;
             lightSections.clear();
             published.clear();
@@ -1642,11 +1699,13 @@ public final class RtTerrain {
             // (their buffers are still retired normally when the accumulator is consumed).
             for (SectionGeom g : this.removed) {
                 g.instanceIndex = -1;
+                g.foliageInstanceIndex = -1;
                 g.slot = -1;
             }
             for (DirtyGroup group : dirtyGroups.values()) {
                 for (SectionGeom g : group.removed) {
                     g.instanceIndex = -1;
+                    g.foliageInstanceIndex = -1;
                     g.slot = -1;
                 }
             }
@@ -1665,11 +1724,18 @@ public final class RtTerrain {
                 SectionGeom g = table.slots.get(inst.customIndex());
                 table.instanceList.set(i, table.instanceFor(g, baseX, baseY, baseZ));
             }
+            for (int i = 0, n = table.foliageInstances.size(); i < n; i++) {
+                RtAccel.Instance inst = table.foliageInstances.get(i);
+                SectionGeom g = table.slots.get(inst.customIndex());
+                if (g != null) {
+                    table.foliageInstances.set(i, table.foliageInstanceFor(g, baseX, baseY, baseZ));
+                }
+            }
             blockX = rbx;
             blockY = rby;
             blockZ = rbz;
         }
-        table.instances = table.instanceList;
+        table.instances = table.liveInstances;
         if (lightsChanged || rebase) {
             markLightHierarchyDirty();
         }
@@ -1699,9 +1765,49 @@ public final class RtTerrain {
         lightHierarchyDirty = true;
     }
 
+    /**
+     * Follow the emitter consumers with the hierarchy's publish gate. Both the ReSTIR candidates and the
+     * RTXDI pass sample the published light buffer, so either switch has to keep it current. Enabling has
+     * to republish: the records were collected when each section was meshed, but no geometry change is
+     * coming that would mark the hierarchy dirty, so the switch alone must. Disabling drops any pending
+     * request — the shader stops reading the buffer on the same frame, and the recorded sections stay
+     * ready for the next enable.
+     *
+     * <p>The alias tables are a second, narrower gate: while NEE-AT owns direct lighting every vertex
+     * samples the baked distribution instead, so the CPU-side Vose tables are dead weight and the
+     * generation is built without them. Because that decision is baked into a published generation, a
+     * flip in either direction republishes — a table-less generation under the alias sampler would read
+     * past an empty buffer.
+     */
+    private void syncLightHierarchyGate() {
+        boolean enabled = CausticaConfig.Rt.Lights.RIS_CANDIDATES.value() > 0
+                || CausticaConfig.Rt.Lights.RTXDI_DI.value();
+        boolean aliases = !neeAtOwnsDirect();
+        if (enabled == lightHierarchyActive && aliases == lightAliasesBuilt) {
+            return;
+        }
+        lightHierarchyActive = enabled;
+        lightAliasesBuilt = aliases;
+        lightHierarchyDirty = enabled;
+    }
+
+    /** NEE-AT replaces both static distributions, unless RTXDI took the visible surface's direct light. */
+    private static boolean neeAtOwnsDirect() {
+        return CausticaConfig.Rt.Lights.NEE_AT.value()
+                && CausticaConfig.Rt.Lights.RIS_CANDIDATES.value() > 0
+                && !CausticaConfig.Rt.Lights.RTXDI_DI.value();
+    }
+
     /** Snapshot only lit sections once the previous complete generation has published. */
     private void flushLightHierarchyUpdate(RtContext ctx) {
-        if (!lightHierarchyDirty || !lightGrid.isIdle()) return;
+        if (!lightHierarchyDirty) return;
+        if (!lightHierarchyActive) {
+            // Emitter NEE off: nothing samples the buffer, so skip the worker build and the upload. The
+            // records stay in `lightSections` and are published in one request when the switch turns on.
+            lightHierarchyDirty = false;
+            return;
+        }
+        if (!lightGrid.isIdle()) return;
         long now = System.nanoTime();
         if (lastLightHierarchyRequestNanos != 0L
                 && now - lastLightHierarchyRequestNanos < LIGHT_HIERARCHY_UPDATE_INTERVAL_NANOS) {
@@ -1709,7 +1815,7 @@ public final class RtTerrain {
         }
         // The manager creates one immutable worker snapshot directly from the sorted values view,
         // avoiding the previous ArrayList + defensive-copy pair on the render thread.
-        lightGrid.request(ctx, lightSections.values(), blockX, blockY, blockZ);
+        lightGrid.request(ctx, lightSections.values(), blockX, blockY, blockZ, lightAliasesBuilt);
         lightHierarchyDirty = false;
         lastLightHierarchyRequestNanos = now;
     }
@@ -1802,6 +1908,7 @@ public final class RtTerrain {
             table.freeSlots.clear();
             table.slots.clear();
             table.instanceList.clear();
+            table.foliageInstances.clear();
             removed.clear();
             prepared.clear();
             ready = false;
@@ -1816,6 +1923,7 @@ public final class RtTerrain {
         table.freeSlots.clear();
         table.slots.clear();
         table.instanceList.clear();
+        table.foliageInstances.clear();
         lightSections.clear();
         for (SectionGeom g : resident.values()) {
             g.destroy();
@@ -1896,6 +2004,7 @@ public final class RtTerrain {
         table.freeSlots.clear();
         table.slots.clear();
         table.instanceList.clear();
+        table.foliageInstances.clear();
         table.instances = null;
         lightSections.clear();
         lightHierarchyDirty = false;

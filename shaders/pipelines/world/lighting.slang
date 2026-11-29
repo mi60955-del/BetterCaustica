@@ -7,6 +7,7 @@ import world_common;
 import world_core;
 import bindings;
 import math;
+import nee_at;
 import trace;
 
 public struct Reservoir {
@@ -39,9 +40,35 @@ public Reservoir resEmpty() {
     return r;
 }
 
+// The two bounce-0 reservoir layers. Both are RIS survivors over the same candidate batch, selected by
+// independent keep streams, and both go through the same temporal and spatial merges. The primary is
+// what the pixel normally shades; the backup exists so a fully occluded survivor can be replaced with a
+// second, independent emitter sample instead of leaving the pixel black.
+public struct ReservoirPair {
+    public Reservoir primary;
+    public Reservoir backup;
+};
+
+public bool resSameSample(Reservoir a, Reservoir b) {
+    return a.lightIndex == b.lightIndex && all(a.suv == b.suv);
+}
+
+// Install one candidate as a reservoir's survivor. Shared by both layers so they cannot drift in which
+// fields a survivor carries.
+public void resTake(inout Reservoir r, uint lightIndex, float2 suv, float3 pos, float3 lnrm, float3 le,
+                    float area, float phat) {
+    r.lightIndex = lightIndex;
+    r.suv = suv;
+    r.pos = pos;
+    r.lnrm = lnrm;
+    r.le = le;
+    r.area = area;
+    r.phat = phat;
+}
+
 // Unshadowed contribution of a fixed light sample point at surface (hitPos,n,v); out p-hat = its
 // luminance (the resampling target). Evaluated from the UNBIASED hitPos — SURF_BIAS is applied only to
-// the shadow-ray origin in shadeReservoir, on whichever side the survivor sample lands. Three receiver
+// the shadow-ray origin in shadeReservoirPair, on whichever side the survivor sample lands. Three receiver
 // modes share one target function because they are mutually exclusive per candidate:
 //   - front hemisphere (ndl>0): the same Lambert(+GGX) BRDF split the sun NEE uses;
 //   - twoSided (particles): billboards have no back face, ndl=abs(ndl) folds both sides into the front;
@@ -108,11 +135,16 @@ public void selectGlobalLight(inout uint proposalSeed, out uint lightIndex) {
     }
 }
 
-public bool findLightGridCell(float3 p, out LightGridCell cell, out int3 cellCoord) {
+// Look up the cell covering p. `inGrid` reports whether p landed inside the grid's extent at all, which
+// is a different question from whether that cell proposes lights: the grid only spans the powered
+// sections plus their neighbour halo, so a surface far from any emitter falls outside it and keeps the
+// global proposal while an in-grid empty cell genuinely has no local candidates.
+public bool lightGridCellAt(float3 p, out LightGridCell cell, out int3 cellCoord, out bool inGrid) {
     cell.spanOffset = 0u;
     cell.spanCount = 0u;
     cell.invWeightSum = 0.0;
     cellCoord = int3(0, 0, 0);
+    inGrid = false;
     if (pc.lightGridCellAddr == 0 || pc.lightGridSpanAddr == 0) return false;
     int3 coord = int3(floor((p - worldPush.lightGridOrigin.xyz) / worldPush.lightGridOrigin.w));
     if (coord.x < 0 || coord.y < 0 || coord.z < 0
@@ -123,7 +155,13 @@ public bool findLightGridCell(float3 p, out LightGridCell cell, out int3 cellCoo
             * uint(worldPush.lightGridDims.x) + uint(coord.x);
     cell = ConstPtr<LightGridCell>(pc.lightGridCellAddr)[linear];
     cellCoord = coord;
+    inGrid = true;
     return cell.spanCount > 0u;
+}
+
+public bool findLightGridCell(float3 p, out LightGridCell cell, out int3 cellCoord) {
+    bool inGrid;
+    return lightGridCellAt(p, cell, cellCoord, inGrid);
 }
 
 public void selectSectionLight(uint firstLight, uint lightCount, inout uint proposalSeed,
@@ -134,54 +172,6 @@ public void selectSectionLight(uint firstLight, uint lightCount, inout uint prop
     bool self = aliasSample - float(column) < alias.accept;
     uint localIndex = self ? column : alias.aliasIndex;
     lightIndex = firstLight + localIndex;
-}
-
-public float unpackUnsignedFloat(uint bits, uint mantissaBits) {
-    uint mantissaMask = (1u << mantissaBits) - 1u;
-    uint mantissa = bits & mantissaMask;
-    uint exponent = (bits >> mantissaBits) & 31u;
-    if (exponent == 0u) {
-        return float(mantissa) * exp2(float(1 - 15 - int(mantissaBits)));
-    }
-    return (1.0 + float(mantissa) / float(1u << mantissaBits))
-            * exp2(float(int(exponent) - 15));
-}
-
-public float3 lightRadiance(Light light) {
-    uint packed = light.le;
-    return float3(unpackUnsignedFloat(packed & 0x7ffu, 6u),
-            unpackUnsignedFloat((packed >> 11u) & 0x7ffu, 6u),
-            unpackUnsignedFloat((packed >> 22u) & 0x3ffu, 5u));
-}
-
-public int3 lightSectionCoord(Light light) {
-    uint packed = light.section;
-    return int3(int(packed & 0x3ffu), int((packed >> 10u) & 0x3ffu),
-            int((packed >> 20u) & 0x3ffu));
-}
-
-// The half axes share three lanes two-at-a-time; see the Light record in world_common.
-public float3 lightHalfU(Light light) {
-    return float3(unpackHalf2(light.halfUxy), unpackHalf2(light.halfUzVx).x);
-}
-
-public float3 lightHalfV(Light light) {
-    return float3(unpackHalf2(light.halfUzVx).y, unpackHalf2(light.halfVyz));
-}
-
-// U x V drives both the emitter normal and the rectangle area, so it is computed once and shared.
-public float3 lightCrossUV(Light light) {
-    return cross(lightHalfU(light), lightHalfV(light));
-}
-
-// The rect spans 2U x 2V, so its area is 4|U x V|.
-public float lightArea(Light light) {
-    return 4.0 * length(lightCrossUV(light));
-}
-
-public float3 lightGeometricNormal(Light light) {
-    float3 normal = normalize(lightCrossUV(light));
-    return (light.section & 0x40000000u) != 0u ? -normal : normal;
 }
 
 public float proposalPdf(Light light, float3 le, LightGridCell cell, int3 cellCoord,
@@ -227,6 +217,149 @@ public void selectLightGridLight(LightGridCell cell, bool useLocal, inout uint p
     }
 }
 
+// --- Emitter MIS -----------------------------------------------------------------------------
+// Two techniques can see the same block emitter: light sampling at a vertex, and the continuation lobe
+// that happens to land on the emitter. A binary either/or gate between them cannot apportion a single
+// sample, and its partition was wrong for glossy receivers — the specular lobe is part of the
+// light-sampling BRDF *and* part of the gathered emission, so a specular bounce that hit an emitter
+// added that light twice. The weights below are the balance heuristic: for one direction they sum to
+// one, so choosing between the techniques changes variance, not the estimate.
+
+// Density (per steradian) with which the vertex's own lobe split samples a direction. `ps` is the
+// specular probability that split used, so mixing the two lobe densities with it reproduces the
+// density of the sampling that actually produced the ray.
+public float bsdfSamplingDensity(float3 n, float3 v, float3 wi, float3 diffAlb, float3 F0, float rough,
+                                 float ps, bool twoSided) {
+    float ndl = dot(n, wi);
+    if (twoSided) {
+        ndl = abs(ndl);
+    } else if (ndl <= 0.0) {
+        return 0.0;
+    }
+    float ndv = max(1.0e-4, dot(n, v));
+    float diffuse = max(0.0, ndl) * INV_PI;
+    float specular = 0.0;
+    if (rough > 0.0) {
+        float3 h = normalize(wi + v);
+        specular = ggxD(max(0.0, dot(n, h)), rough) * ggxG1(ndv, rough) / (4.0 * ndv);
+    }
+    return (1.0 - ps) * diffuse + ps * specular;
+}
+
+// Solid-angle density of one light sample at `samplePos`, viewed from `vertexPos`: the area-to-solid-
+// angle Jacobian of the uniform area sampling the emitters are drawn with.
+public float emitterShapePdf(Light light, float3 vertexPos, float3 samplePos) {
+    float3 toSample = samplePos - vertexPos;
+    float dist2 = max(dot(toSample, toSample), 1.0e-8);
+    float3 wi = toSample / sqrt(dist2);
+    float cosL = max(1.0e-6, dot(lightGeometricNormal(light), -wi));
+    return dist2 / (cosL * max(lightArea(light), 1.0e-8));
+}
+
+// Probability this vertex's light sampler gave `lightIndex` for one candidate, with the shape term
+// excluded. `candidateCount` and `localProbability` must be the values the candidate batch was drawn
+// with: the mixture reweights its two distributions with them.
+public float lightSelectionPdf(uint2 pixel, float3 vertexPos, uint candidateCount, float localProbability,
+                               uint lightIndex) {
+    if ((worldPush.flags & WORLD_FLAG_NEE_AT) != 0u && worldPush.neeAtStateAddress != 0ull) {
+        NeeAtSamplingContext context = neeAtSamplingContext(
+                neeAtLoadState(worldPush.neeAtStateAddress), pixel, candidateCount, true);
+        return context.valid ? neeAtProposalPdf(context, lightIndex) : 0.0;
+    }
+    Light light = ConstPtr<Light>(pc.lightBufAddr)[lightIndex];
+    LightGridCell cell;
+    int3 cellCoord;
+    bool inGrid;
+    if (!lightGridCellAt(vertexPos, cell, cellCoord, inGrid)) {
+        cell.spanOffset = 0u;
+        cell.spanCount = 0u;
+        cell.invWeightSum = 0.0;
+        cellCoord = int3(0, 0, 0);
+    }
+    return proposalPdf(light, lightRadiance(light), cell, cellCoord, localProbability);
+}
+
+// Weight of one light-sampled candidate against the same emitter reached by the continuation lobe. A
+// delta lobe cannot be reached by light sampling at all, so its sample takes the hit instead and the
+// light-sampled term is dropped here.
+public float emitterLightMisWeight(uint2 pixel, float3 vertexPos, float3 samplePos, uint lightIndex,
+                                   float3 n, float3 v, float3 diffAlb, float3 F0, float rough,
+                                   float ps, bool twoSided, uint candidateCount, float localProbability) {
+    if (rough <= 0.0 || lightIndex >= worldPush.lightCount) {
+        return 0.0;
+    }
+    Light light = ConstPtr<Light>(pc.lightBufAddr)[lightIndex];
+    float3 toSample = samplePos - vertexPos;
+    float3 wi = toSample / max(length(toSample), 1.0e-6);
+    float pLight = lightSelectionPdf(pixel, vertexPos, candidateCount, localProbability, lightIndex)
+            * emitterShapePdf(light, vertexPos, samplePos);
+    float pBsdf = bsdfSamplingDensity(n, v, wi, diffAlb, F0, rough, ps, twoSided);
+    float sum = pLight + pBsdf;
+    return sum > 0.0 ? pLight / sum : 1.0;
+}
+
+// Weight of a gathered emitter hit against light sampling of the same emitter at the previous vertex.
+// The emitter is looked up from the same grid the sampler draws from, so a miss means it was never a
+// candidate (sparse or sub-threshold footprints, entities) and the gather must stand in full.
+public float emitterHitMisWeight(uint2 pixel, float3 hitPos, float3 vertexPos, float3 n, float3 v,
+                                 float3 diffAlb, float3 F0, float rough, float ps,
+                                 uint candidateCount, float localProbability) {
+    if (rough <= 0.0) {
+        return 1.0;
+    }
+    uint lightIndex;
+    if (!emitterLightAt(hitPos, lightIndex)) {
+        return 1.0;
+    }
+    Light light = ConstPtr<Light>(pc.lightBufAddr)[lightIndex];
+    float3 toHit = hitPos - vertexPos;
+    float3 wi = toHit / max(length(toHit), 1.0e-6);
+    float pLight = lightSelectionPdf(pixel, vertexPos, candidateCount, localProbability, lightIndex)
+            * emitterShapePdf(light, vertexPos, hitPos);
+    float pBsdf = bsdfSamplingDensity(n, v, wi, diffAlb, F0, rough, ps, false);
+    float sum = pLight + pBsdf;
+    return sum > 0.0 ? pBsdf / sum : 1.0;
+}
+
+// Which light of the buffer a surface hit belongs to. Each cell's spans name the sections near it and a
+// section's lights are one contiguous run, so this scans exactly the candidates the grid would have
+// offered at that place instead of the whole buffer.
+public bool emitterLightAt(float3 hitPos, out uint lightIndex) {
+    lightIndex = 0u;
+    LightGridCell cell;
+    int3 cellCoord;
+    bool inGrid;
+    if (!lightGridCellAt(hitPos, cell, cellCoord, inGrid)) {
+        return false;
+    }
+    uint spanEnd = cell.spanOffset + cell.spanCount;
+    for (uint spanIndex = cell.spanOffset; spanIndex < spanEnd; spanIndex++) {
+        LightGridSpan span = ConstPtr<LightGridSpan>(pc.lightGridSpanAddr)[spanIndex];
+        uint runLength = span.packedLightCounts & 0xffffu;
+        for (uint offset = 0u; offset < runLength; offset++) {
+            uint index = span.firstLight + offset;
+            if (index >= worldPush.lightCount) {
+                break;
+            }
+            Light light = ConstPtr<Light>(pc.lightBufAddr)[index];
+            float3 halfU = lightHalfU(light);
+            float3 halfV = lightHalfV(light);
+            float3 relative = hitPos - (light.pos + worldPush.lightRebase.xyz);
+            // The quad's own plane first: one dot rejects the rest of the section's lights.
+            if (abs(dot(relative, lightGeometricNormal(light))) > 0.02) {
+                continue;
+            }
+            float u = dot(relative, halfU) / max(dot(halfU, halfU), 1.0e-12);
+            float v = dot(relative, halfV) / max(dot(halfV, halfV), 1.0e-12);
+            if (abs(u) <= 1.02 && abs(v) <= 1.02) {
+                lightIndex = index;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 // ---- RIS cost profile. Temporary probes pinned the candidate walk out of the shader to bound what
 // memory-side RIS work could ever be worth. Against an
 // 18.0ms frame at M=8, removing every dependent load (span -> alias -> record) and all lane divergence
@@ -236,16 +369,47 @@ public void selectLightGridLight(LightGridCell cell, bool useLocal, inout uint p
 // would attack the same 5.9ms structurally, but see the note on
 // proposalSeed in tracePath for why it should share the pool rather than the seed.
 
-// Initial RIS over M power-weighted candidates -> one resampled sample, no shadow ray yet. The chosen
-// sample's W = wSum / (M * p-hat); M counts every candidate, including zero-weight ones.
-public Reservoir risInitial(float3 hitPos, float3 n, float3 v, float3 rd, float3 diffAlb, float3 F0,
-                     float rough, bool twoSided, float sss, inout uint seed, inout uint proposalSeed) {
-    Reservoir r = resEmpty();
+// Tiered emitter sampling (lights.ris-tiered). A secondary vertex is lit mostly by the bounce's own
+// transported energy, so spending a full candidate batch on it buys less than the same candidates at the
+// primary hit — the measured cost profile above put 4.3ms of RIS at secondary vertices. Secondary
+// vertices therefore draw RIS_SECONDARY_DIVISOR fewer candidates, and a path stops resampling emitters
+// after RIS_MAX_SHADED_DEPTH shaded surfaces. Both are defined here rather than in the raygen so the
+// dispatch-side pairing and the shader agree on one number.
+public static const uint RIS_SECONDARY_DIVISOR = 4u;
+public static const uint RIS_MAX_SHADED_DEPTH = 2u;
+
+// Initial RIS over M power-weighted candidates -> one resampled sample per layer, no shadow ray yet.
+// Each layer runs its own weighted reservoir over the same candidates with an independent keep stream,
+// so the two survivors are independent draws from the same target. The chosen sample's
+// W = wSum / (M * p-hat); M counts every candidate, including zero-weight ones.
+//
+// `shadedDepth` is the index of this shading point among the path's shaded surfaces (interfaces and
+// particles excluded), which is what tiered mode budgets its candidate count against; `tiered` lets a
+// caller keep the uniform batch (the probe fill does, so its cached radiance does not inherit the path
+// budget). With WORLD_FLAG_RIS_SINGLE_LAYER up, only the primary layer is filled: the backup exists
+// solely to spend a second shadow ray on a fully occluded primary.
+public ReservoirPair risInitial(uint2 pixel, float3 hitPos, float3 n, float3 v, float3 rd,
+                     float3 diffAlb, float3 F0, float rough, bool twoSided, float sss,
+                     uint shadedDepth, bool tiered, inout uint seed, inout uint proposalSeed,
+                     out uint candidateBudget, out float localShare) {
+    ReservoirPair pair;
+    pair.primary = resEmpty();
+    pair.backup = resEmpty();
+    candidateBudget = 0u;
+    localShare = 0.0;
     // The light buffer is published asynchronously with the light hierarchy: on the frames before the
     // first light is published it is null, and dereferencing it would fault the device.
     if (worldPush.lightCount == 0u || pc.lightBufAddr == 0ull) {
-        return r;
+        return pair;
     }
+    // Simple temporal reuse never reads the backup layer, so gathering it there would buy candidates and a
+    // rescue shadow ray that nothing can consume.
+    bool singleLayer = (worldPush.flags
+            & (WORLD_FLAG_RIS_SINGLE_LAYER | WORLD_FLAG_RIS_SIMPLE_TEMPORAL)) != 0u;
+    // The backup layer needs its own stream: sharing the primary's keep decisions would make both layers
+    // select the same survivor, which is the one thing the backup must not be.
+    uint backupSeed = seed ^ 0x9e3779b9u;
+    backupSeed = pcg(backupSeed);
     LightGridCell gridCell;
     int3 gridCellCoord;
     float3 gridLookup = hitPos;
@@ -255,9 +419,20 @@ public Reservoir risInitial(float3 hitPos, float3 n, float3 v, float3 rd, float3
         gridLookup += (float3(rndf(proposalSeed), rndf(proposalSeed), rndf(proposalSeed)) - 0.5)
                 * worldPush.lightGridOrigin.w;
     }
-    bool hasGridCell = findLightGridCell(gridLookup, gridCell, gridCellCoord);
+    bool inGrid;
+    bool hasGridCell = lightGridCellAt(gridLookup, gridCell, gridCellCoord, inGrid);
+    // Tiered mode: a cell inside the grid that proposes no light span has no emitter near enough to
+    // sample, so the walk and its shadow ray are skipped outright. Outside the grid the global list still
+    // holds every published emitter, so that case keeps the global proposal instead of going dark.
+    if (tiered && inGrid && !hasGridCell) {
+        return pair;
+    }
     uint candidateCount = worldPush.risCandidates;
-    r.M = float(candidateCount);
+    if (tiered && shadedDepth > 0u) {
+        candidateCount = max(1u, candidateCount / RIS_SECONDARY_DIVISOR);
+    }
+    pair.primary.M = float(candidateCount);
+    pair.backup.M = singleLayer ? 0.0 : float(candidateCount);
     // Deterministically stratify the proposal mixture. At the default M=8 this schedules exactly six
     // local and two global candidates, with every lane taking the same branch for a given candidate.
     // Counts that are not divisible by four use the nearest practical split with at least one global
@@ -266,12 +441,46 @@ public Reservoir risInitial(float3 hitPos, float3 n, float3 v, float3 rd, float3
             ? max(1u, (candidateCount + 2u) / 4u) : candidateCount;
     uint localCandidateCount = candidateCount - globalCandidateCount;
     float localProbability = float(localCandidateCount) / float(candidateCount);
+    candidateBudget = candidateCount;
+    localShare = localProbability;
+    // NEE-AT changes where the candidates come from, not how they are weighted: every drawn light is still
+    // weighted by the probability this frame's distribution gave it, so the reservoir keeps estimating the
+    // same integral. The emitter-hit side of the MIS balance needs exactly those two numbers back at the
+    // vertex that gathers the hit, which is why the budget and the mixture share leave through the out
+    // parameters. The context is built once per vertex: the tile it points at and the counts it splits
+    // candidates against must not change between candidates of the same reservoir.
+    NeeAtSamplingContext neeAtContext = {};
+    bool neeAt = (worldPush.flags & WORLD_FLAG_NEE_AT) != 0u;
+    if (neeAt) {
+        neeAtContext = neeAtSamplingContext(neeAtLoadState(worldPush.neeAtStateAddress), pixel,
+                candidateCount, true);
+        // NEE-AT replaces the static samplers outright, so an unserviceable context (a pixel outside the
+        // distribution, or a bake that has not run yet) yields no candidates instead of falling back to
+        // the alias tables: a generation built while NEE-AT owns direct lighting carries no alias tables,
+        // and reading them would run off an empty buffer. The bake is rebuilt every frame, so the gap
+        // lasts at most one frame.
+        if (!neeAtContext.valid) {
+            pair.primary.M = 0.0;
+            pair.backup.M = 0.0;
+            return pair;
+        }
+    }
     for (uint c = 0u; c < candidateCount; c++) {
         uint li;
-        uint globalsBefore = (c * globalCandidateCount) / candidateCount;
-        uint globalsAfter = ((c + 1u) * globalCandidateCount) / candidateCount;
-        bool useLocal = hasGridCell && globalsAfter == globalsBefore;
-        selectLightGridLight(gridCell, useLocal, proposalSeed, li);
+        if (neeAt) {
+            li = neeAtSampleLight(neeAtContext, c, proposalSeed);
+            // A tile with no usable history yet reports no light for its local candidates; those candidates
+            // contribute nothing rather than resampling, which is the same estimate as drawing a light of
+            // zero probability.
+            if (li >= worldPush.lightCount) {
+                continue;
+            }
+        } else {
+            uint globalsBefore = (c * globalCandidateCount) / candidateCount;
+            uint globalsAfter = ((c + 1u) * globalCandidateCount) / candidateCount;
+            bool useLocal = hasGridCell && globalsAfter == globalsBefore;
+            selectLightGridLight(gridCell, useLocal, proposalSeed, li);
+        }
         Light lg = ConstPtr<Light>(pc.lightBufAddr)[li];
         // Soft shadows: uniform point on the emitter rectangle ((s,t) in [-1,1]^2, pdf 1/area).
         float s = rndf(seed) * 2.0 - 1.0;
@@ -287,21 +496,25 @@ public Reservoir risInitial(float3 hitPos, float3 n, float3 v, float3 rd, float3
         if (phat <= 0.0) {
             continue;
         }
-        float sourcePdf = proposalPdf(lg, le, gridCell, gridCellCoord, localProbability);
+        float sourcePdf = neeAt ? neeAtProposalPdf(neeAtContext, li)
+                : proposalPdf(lg, le, gridCell, gridCellCoord, localProbability);
         float w = phat / max(sourcePdf, 1.0e-20);
-        r.wSum += w;
-        if (rndf(seed) * r.wSum < w) { // weighted reservoir update
-            r.lightIndex = li;
-            r.suv = float2(s, t);
-            r.pos = sp;
-            r.lnrm = lightNormal;
-            r.le = le;
-            r.area = area;
-            r.phat = phat;
+        pair.primary.wSum += w;
+        if (rndf(seed) * pair.primary.wSum < w) { // weighted reservoir update
+            resTake(pair.primary, li, float2(s, t), sp, lightNormal, le, area, phat);
+        }
+        if (!singleLayer) {
+            pair.backup.wSum += w;
+            if (rndf(backupSeed) * pair.backup.wSum < w) { // independent update, same candidate
+                resTake(pair.backup, li, float2(s, t), sp, lightNormal, le, area, phat);
+            }
         }
     }
-    r.W = r.phat > 0.0 ? (r.wSum / (r.M * r.phat)) : 0.0;
-    return r;
+    pair.primary.W = pair.primary.phat > 0.0
+            ? (pair.primary.wSum / (pair.primary.M * pair.primary.phat)) : 0.0;
+    pair.backup.W = pair.backup.phat > 0.0
+            ? (pair.backup.wSum / (pair.backup.M * pair.backup.phat)) : 0.0;
+    return pair;
 }
 
 // Reproject a current-frame pixel into last frame's reservoir image, in texels. False when it leaves the
@@ -317,26 +530,76 @@ public bool prevTexelOf(uint2 pix, inout float2 prevTexel) {
 }
 
 // One texel of last frame's reservoir, re-expanded and re-evaluated for the current shading point, or an
-// empty reservoir when it cannot be used. The image lanes are (light index as float, W, M, linear depth of
-// the point that was shaded) and the companion pair holds the survivor's (s,t) on the emitter rectangle.
+// empty reservoir when it cannot be used. The image lanes are (light index as float, W, M, the reversed-Z
+// NDC depth the point was shaded at) and the companion pair holds the survivor's (s,t) on the emitter
+// rectangle. `layer` selects the primary (0) or backup (1) history pair; both are gated identically.
 //
 // The stored index is remapped through pc.lightTranslationAddr before it is dereferenced, because a global
 // light index carries no meaning across a republish. The sample point is then re-derived from this frame's
 // emitter record rather than re-drawn: re-drawing it would leave W and p-hat describing different samples.
 //
-// Depth rejects a surface that has slid in front of or behind this one: absolute at close range, relative
-// far away, since a fixed epsilon rejects every distant surface and a purely relative one accepts a wall
-// moving through the frame. The normal catches what depth cannot — a reprojection that stayed on one plane
-// but crossed a feature edge, where the history carries a different lobe and reusing it reads as grain
-// rather than as blur.
-public bool storedReservoirAt(uint2 texel, float depth, float3 hitPos, float3 n, float3 v, float3 rd,
-                             float3 diffAlb, float3 F0, float rough, float sss, inout Reservoir stream) {
+// The geometry gate is symmetric and lives entirely in the previous frame's space. Comparing the history
+// lane against THIS frame's depth would reject a static surface as soon as the camera moved along its view
+// axis, because the same point sits at a different NDC depth from the new camera; so the current point is
+// projected through prevViewProj and both depths then belong to the same camera. The history point is
+// unprojected back out of its texel and moved into this frame, where it must lie on this pixel's tangent
+// plane: a coplanar neighbour passes however far it is from the reprojected centre, while a step or a
+// different surface fails even when its depth happens to match. The normal test adds orientation, which
+// the plane cannot express. It reads this frame's guide at the same texel, so it is only a proxy for the
+// normal the history was written with: the reprojection tests above are what establish that the two
+// texels describe the same point, and a moving camera can only make this last test more conservative.
+// It is compared in absolute terms because the closest-hit shader orients every normal toward the ray:
+// the same two-sided surface (foliage, panes, particles) legitimately carries opposite normals on either
+// side, and a signed dot would reject that history on every other frame.
+public bool storedReservoirAt(int layer, uint2 texel, float3 hitPos, float3 n, float3 v,
+                             float3 rd, float3 diffAlb, float3 F0, float rough, float sss,
+                             inout Reservoir stream) {
     stream = resEmpty();
-    float4 stored = reservoirPrev[texel];
+    float4 stored;
+    float2 histSuv;
+    if (layer == 0) {
+        stored = reservoirPrev[texel];
+        histSuv = reservoirSamplePrev[texel].xy;
+    } else {
+        stored = reservoirBackupPrev[texel];
+        histSuv = reservoirBackupSamplePrev[texel].xy;
+    }
     if (stored.z <= 0.0 || stored.y <= 0.0) {
         return false;
     }
-    if (abs(stored.w - depth) > max(0.25, 0.02 * depth) || dot(gNormal[texel].xyz, n) <= 0.8) {
+    // Forward: this pixel's own point, in the camera the history was written from.
+    float4 prevClip = mul(worldPush.prevViewProj, float4(hitPos + worldPush.camDelta, 1.0));
+    if (prevClip.w <= 1.0e-4) {
+        return false; // the point sat behind the previous camera
+    }
+    uint2 size;
+    gMotion.GetDimensions(size.x, size.y);
+    float2 ndc = (float2(texel) + 0.5) / float2(size) * 2.0 - 1.0;
+    float4 histH = mul(worldPush.prevInvViewProj, float4(ndc, stored.w, 1.0));
+    if (histH.w <= 1.0e-6) {
+        return false;
+    }
+    float3 histPrev = histH.xyz / histH.w; // the point the history texel shaded, previous-camera-relative
+    float prevAxial = prevClip.w;
+    float histAxial = -histPrev.z;
+    // The axial tests are deliberately loose: their job is only to reject a surface that has slid a long
+    // way in front of or behind this one, which is a coarse check a slanted-but-coplanar neighbour must
+    // survive (20 px on a floor at a grazing angle spans several blocks of depth). The plane distance
+    // below is what makes the fine decision.
+    if (abs(histAxial - prevAxial) > max(0.5, 0.05 * prevAxial)) {
+        return false;
+    }
+    // Backward: the same point moved into this frame, tested against this pixel's plane. A step or a
+    // parallel surface at another offset puts the neighbour off this plane by its own separation, while a
+    // coplanar neighbour passes at any lateral offset — which is what lets the disc reach across a
+    // slanted floor without reaching across a ledge.
+    float3 histCur = histPrev - worldPush.camDelta;
+    float curAxial = -hitPos.z;
+    if (abs(-histCur.z - curAxial) > max(0.5, 0.05 * curAxial)
+            || abs(dot(histCur - hitPos, n)) > max(0.25, 0.02 * curAxial)) {
+        return false;
+    }
+    if (abs(dot(gNormal[texel].xyz, n)) <= 0.8) {
         return false;
     }
     uint historyIndex = uint(stored.x);
@@ -353,7 +616,6 @@ public bool storedReservoirAt(uint2 texel, float depth, float3 hitPos, float3 n,
         return false;
     }
     Light lg = ConstPtr<Light>(pc.lightBufAddr)[uint(translated)];
-    float2 histSuv = reservoirSamplePrev[texel].xy;
     stream.lightIndex = uint(translated);
     stream.suv = histSuv;
     stream.pos = lg.pos + worldPush.lightRebase.xyz
@@ -403,25 +665,105 @@ public void reuseInto(inout Reservoir best, Reservoir stream, float admitted, in
     }
 }
 
+// Write one layer's survivor into this frame's history image. The lanes are (light index, W, M, linear
+// depth); the companion image carries (s,t). Both layers advance together, so the host can ping-pong the
+// two pairs as one unit.
+public void storeReservoirLayer(int layer, uint2 pix, Reservoir r, float depth) {
+    if (layer == 0) {
+        reservoirCur[pix] = float4(float(r.lightIndex), r.W, r.M, depth);
+        reservoirSampleCur[pix] = r.suv;
+    } else {
+        reservoirBackupCur[pix] = float4(float(r.lightIndex), r.W, r.M, depth);
+        reservoirBackupSampleCur[pix] = r.suv;
+    }
+}
+
+// Drop one layer's stored history after its survivor turned out fully occluded. Without this the sample
+// keeps its accumulated confidence and returns through the temporal merge on later frames even though
+// every shading attempt rejects it, so the pixel would keep paying for a second ray to rediscover it.
+public void clearStoredReservoir(int layer, uint2 pix, float depth) {
+    storeReservoirLayer(layer, pix, resEmpty(), depth);
+}
+
 // Screen-space temporal reuse of the bounce-0 diffuse reservoir, and the write-back that feeds next frame.
 // The ceiling never drops below this frame's own candidate count: at that point the history contributes
-// zero and the merge degenerates exactly to single-frame shading.
-public Reservoir risTemporal(Reservoir cur, uint2 pix, float depth, float3 hitPos, float3 n, float3 v,
-                            float3 rd, float3 diffAlb, float3 F0, float rough, float sss,
-                            inout uint seed) {
-    Reservoir best = cur;
-    if (worldPush.risTemporalReuse != 0u) {
-        float2 prevTexel;
-        Reservoir hist;
-        if (prevTexelOf(pix, prevTexel)
-                && storedReservoirAt(int2(prevTexel), depth, hitPos, n, v, rd, diffAlb, F0, rough, sss,
-                        hist)) {
-            reuseInto(best, hist, min(hist.M, max(float(worldPush.risTemporalHistory), cur.M) - cur.M),
+// zero and the merge degenerates exactly to single-frame shading. Each layer merges against its own
+// history with its own admission stream, so the backup stays an independent sample rather than collapsing
+// onto the primary's survivor.
+public ReservoirPair risTemporal(ReservoirPair cur, uint2 pix, float depth, float3 hitPos, float3 n,
+                                 float3 v, float3 rd, float3 diffAlb, float3 F0, float rough,
+                                 float sss, inout uint seed) {
+    ReservoirPair best = cur;
+    // The history images are only ever read by the merge below, which the same switch gates, so with reuse
+    // off both the merge and the four image writes it would feed are skipped. Enabling reuse therefore
+    // starts from whatever the last reuse-on frame stored (the depth and normal gates reject the rest).
+    if (worldPush.risTemporalReuse == 0u) {
+        return best;
+    }
+    bool singleLayer = (worldPush.flags & WORLD_FLAG_RIS_SINGLE_LAYER) != 0u;
+    uint backupSeed = seed ^ 0x51ed270bu;
+    backupSeed = pcg(backupSeed);
+    float2 prevTexel;
+    Reservoir hist;
+    if (prevTexelOf(pix, prevTexel)) {
+        if (storedReservoirAt(0, int2(prevTexel), hitPos, n, v, rd, diffAlb, F0, rough, sss, hist)) {
+            reuseInto(best.primary, hist,
+                    min(hist.M, max(float(worldPush.risTemporalHistory), cur.primary.M) - cur.primary.M),
                     seed);
         }
+        if (!singleLayer && storedReservoirAt(1, int2(prevTexel), hitPos, n, v, rd, diffAlb, F0,
+                rough, sss, hist)) {
+            reuseInto(best.backup, hist,
+                    min(hist.M, max(float(worldPush.risTemporalHistory), cur.backup.M) - cur.backup.M),
+                    backupSeed);
+        }
     }
-    reservoirCur[pix] = float4(float(best.lightIndex), best.W, best.M, depth);
-    reservoirSampleCur[pix] = best.suv;
+    storeReservoirLayer(0, pix, best.primary, depth);
+    if (!singleLayer) {
+        storeReservoirLayer(1, pix, best.backup, depth);
+    }
+    return best;
+}
+
+// How many samples the simple merge below is willing to accumulate in total.
+public static const float RIS_SIMPLE_TEMPORAL_CEILING = 8.0;
+
+// Simple temporal reuse: merge this pixel's own previous reservoir into this frame's, and keep this frame's
+// survivor instead of drawing between the two.
+//
+// Growing only the effective sample count means the estimate stays p-hat_now(y) / pdf(y) * W with every
+// admitted history sample's weight averaged in, so a still pixel converges the way an 8-sample reservoir
+// would, while a moving one accumulates nothing and falls back to single-frame shading. Nothing here reads
+// a neighbour or the backup layer: the result depends only on this pixel's own reprojected footprint, which
+// is what makes the mode easy to judge against the full merge.
+//
+// The ceiling is fixed rather than a setting: this mode exists to be compared against the full path, and a
+// second history-size knob would change two things at once.
+public ReservoirPair risTemporalSimple(ReservoirPair cur, uint2 pix, float depth, float3 hitPos, float3 n,
+                                      float3 v, float3 rd, float3 diffAlb, float3 F0, float rough,
+                                      float sss) {
+    ReservoirPair best = cur;
+    if (worldPush.risTemporalReuse == 0u) {
+        return best;
+    }
+    float2 prevTexel;
+    Reservoir hist;
+    if (!prevTexelOf(pix, prevTexel)) {
+        // Off-screen last frame: keep this frame's reservoir and store it, so the pixel starts a fresh
+        // history instead of inheriting whatever a different surface left in that texel.
+        storeReservoirLayer(0, pix, best.primary, depth);
+        return best;
+    }
+    if (storedReservoirAt(0, int2(prevTexel), hitPos, n, v, rd, diffAlb, F0, rough, sss, hist)) {
+        float admitted = min(hist.M, max(RIS_SIMPLE_TEMPORAL_CEILING, cur.primary.M) - cur.primary.M);
+        float w = hist.W * hist.phat * admitted;
+        if (admitted > 0.0 && w > 0.0 && cur.primary.phat > 0.0) {
+            best.primary.M = cur.primary.M + admitted;
+            best.primary.wSum = cur.primary.wSum + w;
+            best.primary.W = best.primary.wSum / (best.primary.M * cur.primary.phat);
+        }
+    }
+    storeReservoirLayer(0, pix, best.primary, depth);
     return best;
 }
 
@@ -451,13 +793,16 @@ public static const float RIS_SPATIAL_RADIUS_PX = 20.0;
 // worldPush.risTemporalReuse gates this too, not just risTemporal: every borrowed sample comes from a
 // previous frame, so the switch means "reuse last frame's reservoirs at all" and turning it off has to
 // leave a pixel with nothing but this frame's own candidates.
-public Reservoir risSpatial(Reservoir cur, uint2 pix, float depth, float3 hitPos, float3 n, float3 v,
-                           float3 rd, float3 diffAlb, float3 F0, float rough, float sss,
-                           inout uint seed) {
-    Reservoir best = cur;
+public ReservoirPair risSpatial(ReservoirPair cur, uint2 pix, float3 hitPos, float3 n,
+                                float3 v, float3 rd, float3 diffAlb, float3 F0, float rough,
+                                float sss, inout uint seed) {
+    ReservoirPair best = cur;
     if (worldPush.risTemporalReuse == 0u) {
         return best;
     }
+    bool singleLayer = (worldPush.flags & WORLD_FLAG_RIS_SINGLE_LAYER) != 0u;
+    uint backupSeed = seed ^ 0x51ed270bu;
+    backupSeed = pcg(backupSeed);
     float2 centre;
     uint2 size;
     gMotion.GetDimensions(size.x, size.y);
@@ -474,45 +819,118 @@ public Reservoir risSpatial(Reservoir cur, uint2 pix, float depth, float3 hitPos
             continue;
         }
         Reservoir stream;
-        if (storedReservoirAt(texel, depth, hitPos, n, v, rd, diffAlb, F0, rough, sss, stream)) {
-            reuseInto(best, stream, min(stream.M, cur.M), seed);
+        if (storedReservoirAt(0, uint2(texel), hitPos, n, v, rd, diffAlb, F0, rough, sss, stream)) {
+            reuseInto(best.primary, stream, min(stream.M, cur.primary.M), seed);
+        }
+        if (!singleLayer
+                && storedReservoirAt(1, uint2(texel), hitPos, n, v, rd, diffAlb, F0, rough, sss,
+                        stream)) {
+            reuseInto(best.backup, stream, min(stream.M, cur.backup.M), backupSeed);
         }
     }
     return best;
 }
 
-// Shade a finalized reservoir: recompute the survivor's contribution at (hitPos,n,v), cast ONE shadow
-// ray, and return throughput-free radiance contrib*vis*W. The one ray serves whichever term fired for
-// the survivor (front BRDF, twoSided billboard, or SSS backscatter) — the origin is biased toward the
-// sample's side of the surface.
-public float3 shadeReservoir(Reservoir s, float3 hitPos, float3 n, float3 v, float3 rd, float3 diffAlb,
-                      float3 F0, float rough, bool twoSided, float sss, int hitDepth) {
-    if (s.W <= 0.0 || s.phat <= 0.0) {
-        return float3(0.0, 0.0, 0.0);
+public struct ShadedReservoir {
+    public float3 radiance;
+    // One bit per layer whose shadow ray was traced and came back fully occluded, so the caller can drop
+    // that layer's stored history. A layer that was empty, or whose p-hat vanished at this receiver, is
+    // not marked: it has nothing worth invalidating.
+    public uint occluded;
+    // Shadow rays this call actually traced (zero when shadowSkipDepth skipped them), so the raygen can
+    // report an exact mean per traced pixel instead of re-deriving the depth condition at the call site.
+    public uint shadowRays;
+    // The primary layer's ray was traced: the failure rate's denominator.
+    public bool primaryTested;
+    // The primary layer's ray was traced and came back fully occluded.
+    public bool primaryFailed;
+    // The primary failed and the backup's ray then returned visible light: the pair rescued a pixel that
+    // would otherwise have shaded black.
+    public bool backupRescued;
+};
+
+// Shade a finalized pair: recompute the primary survivor's contribution at (hitPos,n,v) and cast its
+// shadow ray. Only when that ray comes back fully occluded is the backup's ray cast, so an unoccluded
+// pixel still pays exactly one ray and an occluded one pays two. Each ray serves whichever term fired
+// for its survivor (front BRDF, twoSided billboard, or SSS backscatter) — the origin is biased toward
+// the sample's side of the surface.
+//
+// Choosing the layer by the primary's visibility is a biased estimator: a pixel whose primary is hidden
+// reports the backup's W instead of zero, so occluder silhouettes brighten instead of darkening. That is
+// the intended trade — the second ray is spent only where the primary's own answer would have been
+// black, and the backup is a genuine reservoir sample rather than an arbitrary guess.
+public ShadedReservoir shadeReservoirPair(ReservoirPair pair, uint2 pixel, float3 hitPos, float3 n,
+                                          float3 v, float3 rd, float3 diffAlb, float3 F0, float rough,
+                                          bool twoSided, float sss, int hitDepth, uint candidateCount,
+                                          float localProbability, float ps) {
+    ShadedReservoir out;
+    out.radiance = float3(0.0, 0.0, 0.0);
+    out.occluded = 0u;
+    out.shadowRays = 0u;
+    out.primaryTested = false;
+    out.primaryFailed = false;
+    out.backupRescued = false;
+    for (int layer = 0; layer < 2; layer++) {
+        Reservoir s;
+        if (layer == 0) {
+            s = pair.primary;
+        } else {
+            s = pair.backup;
+        }
+        if (s.W <= 0.0 || s.phat <= 0.0) {
+            continue;
+        }
+        // A backup holding the identical emitter point has the same visibility as the primary, so its ray
+        // could only repeat the answer the primary already gave.
+        if (layer == 1 && pair.primary.W > 0.0 && resSameSample(pair.primary, s)) {
+            break;
+        }
+        float phat;
+        float3 contrib = evalSampleContrib(s.pos, s.lnrm, s.le, s.area, hitPos, n, v, rd,
+                diffAlb, F0, rough, twoSided, sss, phat);
+        if (phat <= 0.0) {
+            continue;
+        }
+        // Pick the shadow-ray origin on the sample's side of the surface FIRST, then measure the ray from
+        // that origin — measuring dist from hitPos while tracing from the biased origin shifts the ray tip
+        // up to SURF_BIAS*ndl toward the emitter plane, beating the 0.001*dist stop-short margin for lights
+        // closer than ~SURF_BIAS/0.001 blocks -> shadow ray hits the emitter's own face -> per-texel black.
+        float side = dot(n, s.pos - hitPos) >= 0.0 ? 1.0 : -1.0;
+        float3 origin = hitPos + side * n * SURF_BIAS;
+        float3 toL = s.pos - origin;
+        float dist = length(toL);
+        // Deeper vertices may skip the ray: their emitter light is indirect and dim, so losing its
+        // occlusion reads as slightly leaked far-bounce glow, while each traced ray stalls the whole warp.
+        bool traced = worldPush.shadowSkipDepth == 0u
+                || uint(max(hitDepth, 0)) < worldPush.shadowSkipDepth;
+        float3 vis = float3(1.0);
+        if (traced) {
+            out.shadowRays++;
+            if (layer == 0) {
+                out.primaryTested = true;
+            }
+            // Stop just short of the sample point so the ray doesn't self-occlude on the emitter's own face.
+            VisibilityResult shadow = visibility(origin, toL / dist, dist * 0.999);
+            vis = shadow.transmittance;
+        }
+        // Partial transmittance (coloured glass, fog) is a real contribution, not an occlusion: accept it
+        // rather than paying a second ray for a dimmer but non-zero answer.
+        if (max(vis.r, max(vis.g, vis.b)) > 0.0) {
+            // Apportion this sample against the continuation lobe that could have reached the same
+            // emitter. The reservoir's target stays unweighted, so reuse and the W = wSum/(M*p-hat) form
+            // are untouched; the balance weight only scales the one direction being shaded.
+            float mis = emitterLightMisWeight(pixel, hitPos, s.pos, s.lightIndex, n, v, diffAlb, F0, rough,
+                    ps, twoSided, candidateCount, localProbability);
+            out.radiance = contrib * vis * s.W * mis;
+            out.backupRescued = layer == 1 && out.primaryFailed;
+            return out;
+        }
+        out.occluded |= 1u << uint(layer);
+        if (layer == 0 && traced) {
+            out.primaryFailed = true;
+        }
     }
-    float phat;
-    float3 contrib = evalSampleContrib(s.pos, s.lnrm, s.le, s.area, hitPos, n, v, rd,
-            diffAlb, F0, rough, twoSided, sss, phat);
-    if (phat <= 0.0) {
-        return float3(0.0, 0.0, 0.0);
-    }
-    // Pick the shadow-ray origin on the sample's side of the surface FIRST, then measure the ray from
-    // that origin — measuring dist from hitPos while tracing from the biased origin shifts the ray tip
-    // up to SURF_BIAS*ndl toward the emitter plane, beating the 0.001*dist stop-short margin for lights
-    // closer than ~SURF_BIAS/0.001 blocks -> shadow ray hits the emitter's own face -> per-texel black.
-    float side = dot(n, s.pos - hitPos) >= 0.0 ? 1.0 : -1.0;
-    float3 origin = hitPos + side * n * SURF_BIAS;
-    float3 toL = s.pos - origin;
-    float dist = length(toL);
-    // Deeper vertices may skip the ray: their emitter light is indirect and dim, so losing its
-    // occlusion reads as slightly leaked far-bounce glow, while each traced ray stalls the whole warp.
-    float3 vis = float3(1.0);
-    if (worldPush.shadowSkipDepth == 0u || uint(max(hitDepth, 0)) < worldPush.shadowSkipDepth) {
-        // Stop just short of the sample point so the ray doesn't self-occlude on the emitter's own face.
-        VisibilityResult shadow = visibility(origin, toL / dist, dist * 0.999);
-        vis = shadow.transmittance;
-    }
-    return contrib * vis * s.W;
+    return out;
 }
 
 // TLAS instance-mask bits (set on the Java side, ANDed against these per-ray cull masks):
@@ -773,10 +1191,16 @@ public void fillProbeRay(uint2 pix, uint2 dimensions) {
             float3 p = hitPos + n * SURF_BIAS;
             uint proposalSeed = seed ^ (probeIndex * 2654435761u);
             proposalSeed = pcg(proposalSeed);
-            Reservoir reservoir = risInitial(p, n, -dir, dir, diffAlb, payload.f0, rough,
-                    false, 0.0, seed, proposalSeed);
-            radiance += shadeReservoir(reservoir, p, n, -dir, dir, diffAlb, payload.f0, rough,
-                    false, 0.0, 0);
+            uint probeCandidates = 0u;
+            float probeShare = 0.0;
+            ReservoirPair reservoir = risInitial(pix, p, n, -dir, dir, diffAlb, payload.f0, rough,
+                    false, 0.0, 0u, false, seed, proposalSeed, probeCandidates, probeShare);
+            // The probe gathers the whole BRDF, so its lobe mix is the one the shader would sample: the
+            // same specular share, never a delta (the probe path has no exactSpecular notion).
+            float probePs = clamp(luminance(payload.f0) / (luminance(payload.f0) + luminance(diffAlb) + 1.0e-4),
+                    0.1, 0.9);
+            radiance += shadeReservoirPair(reservoir, pix, p, n, -dir, dir, diffAlb, payload.f0, rough,
+                    false, 0.0, 0, probeCandidates, probeShare, probePs).radiance;
         }
     }
 

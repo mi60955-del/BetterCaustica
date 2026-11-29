@@ -18,7 +18,8 @@ import world_common;
 
 [[vk::binding(2, 0)]] public Sampler2D blockAlbedoAtlas;
 // Kept at 22 so the G_* guides stay contiguous at 3..9: RtPipeline maps guide slots onto consecutive
-// binding numbers, and 10..21 already hold the LUTs, reservoirs, cloud volumes and lens history.
+// binding numbers, and 10..21 plus 23..29 already hold the LUTs, reservoirs, cloud volumes, half-res
+// indirect scratch and lens history.
 [[vk::binding(22, 0)]] public Sampler2D celestialsAtlas;
 [[vk::binding(10, 0)]] public Sampler2D skyViewLut;
 [[vk::binding(11, 0)]] public Sampler2D transmittanceLut;
@@ -43,6 +44,17 @@ import world_common;
 [[vk::binding(15, 0)]] [format("rg16f")] public RWTexture2D<float2> reservoirSamplePrev;
 [[vk::binding(16, 0)]] [format("rg16f")] public RWTexture2D<float2> reservoirSampleCur;
 
+// The backup layer of that reservoir. It is a second RIS survivor over the same candidate batch with an
+// independent keep stream, carried through the same temporal and spatial merges in its own history, so a
+// pixel whose primary survivor is fully occluded can shade an independent emitter sample instead of
+// returning black. Same lanes and same formats as the primary pair, and it must advance on exactly the
+// same step: the backup merge reads the frame the primary merge reads, or it would pair a sample with
+// another frame's weight.
+[[vk::binding(26, 0)]] [format("rgba32f")] public RWTexture2D<float4> reservoirBackupPrev;
+[[vk::binding(27, 0)]] [format("rgba32f")] public RWTexture2D<float4> reservoirBackupCur;
+[[vk::binding(28, 0)]] [format("rg16f")] public RWTexture2D<float2> reservoirBackupSamplePrev;
+[[vk::binding(29, 0)]] [format("rg16f")] public RWTexture2D<float2> reservoirBackupSampleCur;
+
 [[vk::binding(0, 1)]] public Sampler2D entityAlbedoTex[];
 [[vk::binding(1, 1)]] public Sampler2D materialSurface0Tex[];
 [[vk::binding(2, 1)]] public Sampler2D materialNormalAoTex[];
@@ -59,12 +71,11 @@ import world_common;
 // present pass. Render resolution, matching the guides.
 [[vk::binding(18, 0)]][format("rgba16f")] public RWTexture2D<float4> volumeDebug;
 
-// The cloud shape field: one 512-square RGBA noise atlas (RtCloudNoise), sampled in tile-relative
-// units by every deck of the procedural cloud stack. Red carries fine detail, green and blue the two
-// vertical corners of the cell field volume.slang reads through a fixed row offset (see
-// cloudCellNoise), and alpha a spare octave. Wrapping and mips are the sampler's: the tile repeats
-// across the sky, and the mip chain is what keeps a distant deck from crawling.
-[[vk::binding(19, 0)]] public Sampler2D cloudNoise;
+// The volumetric cloud deck's noise (ItrpVolumeNoise), both RGBA8 3D textures with repeat addressing
+// and trilinear filtering: shape is 64^3 (r Perlin-Worley, gba Worley fBm at 4/8/16 cells), detail is
+// 32^3 (rgb Worley fBm). Generated procedurally at device bring-up; see ItrpVolumeNoise.
+[[vk::binding(19, 0)]] public Sampler3D itrpVolumeShapeNoise;
+[[vk::binding(25, 0)]] public Sampler3D itrpVolumeDetailNoise;
 
 // The lens ceiling's per-pixel history: the last frame's pinhole view depth, which the next frame's
 // primary raygen reads before it builds its ray. Render resolution like the guides it sits beside, but it
@@ -81,3 +92,22 @@ import world_common;
 // Both are allocated and bound on every frame so the descriptor layout does not change with the setting.
 [[vk::binding(23, 0)]][format("rgba16f")] public RWTexture2D<float4> indirectHalf;
 [[vk::binding(24, 0)]][format("r32f")] public RWTexture2D<float> indirectHalfDepth;
+
+// Indirect-trace counters, in the order RtTraceStats reads them. All are summed over the pixels this
+// dispatch actually traced, so the host derives the layer failure/rescue rates and the mean shadow rays
+// per traced pixel from them. The pixel count is accumulated here rather than computed on the host: the
+// probe early-out returns before it, the subsample gate drops a pixel without recording one, and only the
+// dispatch knows which pixels reached the end of the queue.
+public static const uint TRACE_STAT_PIXELS = 0u;
+public static const uint TRACE_STAT_SHADOW_RAYS = 1u;
+public static const uint TRACE_STAT_PRIMARY_TESTED = 2u;
+public static const uint TRACE_STAT_PRIMARY_FAILED = 3u;
+public static const uint TRACE_STAT_BACKUP_RESCUED = 4u;
+
+public void traceStatAdd(uint index, uint delta) {
+    if (pc.traceStatsAddr == 0ull) {
+        return;
+    }
+    uint unused;
+    InterlockedAdd(*DevicePtr<uint>(pc.traceStatsAddr + uint64_t(index) * 4ull), delta, unused);
+}

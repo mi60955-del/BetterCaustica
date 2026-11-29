@@ -3,6 +3,8 @@ package dev.comfyfluffy.caustica.rt.entity;
 import com.mojang.blaze3d.vertex.PoseStack;
 import dev.comfyfluffy.caustica.CausticaConfig;
 import dev.comfyfluffy.caustica.CausticaMod;
+import dev.comfyfluffy.caustica.client.DhLodCapture;
+import dev.comfyfluffy.caustica.client.DhLodTextures;
 import dev.comfyfluffy.caustica.mixin.ParticleAccessor;
 import dev.comfyfluffy.caustica.mixin.ParticleEngineAccessor;
 import dev.comfyfluffy.caustica.mixin.ParticleGroupAccessor;
@@ -154,6 +156,12 @@ public final class RtEntities {
 
     // EntityGeom: four addresses + rigid displacement + three geometry triangle bases + padding = 64 B.
     private static final int TABLE_ENTRY_BYTES = 64;
+    /**
+     * Bytes reserved after the geometry table for the Distant Horizons column-coverage grid. The grid is
+     * one bit per 16-block column of the render-distance window, so this covers a 128-chunk window with
+     * room to spare; a grid that does not fit simply disables coverage rejection for that frame.
+     */
+    private static final int DH_COVERAGE_BYTES = 64 * 1024;
     // Fixed-size geometry-table ring. Timeline completion guards host writes; ring depth avoids routine waits.
     private static final int TABLE_RING = 6;
     // Stale-cache eviction horizon and default reusable-resource ring depth.
@@ -694,6 +702,49 @@ public final class RtEntities {
             shutdown();
             throw t;
         }
+        // Distant Horizons LOD sections join this frame as one more kind of "entity": a TLAS instance
+        // over a rectangle BLAS, with the geometry record carrying the quad buffer, the column coverage
+        // grid, the per-tile material table and DH's block-ratio atlas slot. They are admitted against
+        // their own VRAM budget and are not counted against the entity cap.
+        var dhLods = RtDhLods.INSTANCE.prepare(ctx, camX, camZ);
+        RtDhLods.INSTANCE.recordPending(op -> {
+            beginBuildIfNeeded(ctx, build);
+            build.blas.add(op);
+        });
+        long dhCoverageAddress = 0L;
+        if (!dhLods.isEmpty()) {
+            beginBuildIfNeeded(ctx, build);
+            var coverage = RtDhLods.INSTANCE.coverage();
+            long offset = (long) tableCapacity * TABLE_ENTRY_BYTES;
+            if (coverage.bytes() <= DH_COVERAGE_BYTES) {
+                coverage.write(MemoryUtil.memByteBuffer(build.tableBase + offset, coverage.bytes()),
+                        rbx, rby, rbz);
+                build.table.buffer.flush(offset, coverage.bytes());
+                dhCoverageAddress = build.geomTableAddr + offset;
+            }
+        }
+        long dhMaterialAddress = dhLods.isEmpty() ? 0L : DhLodMaterials.INSTANCE.address(ctx);
+        int dhAtlasSlot = DhLodTextures.slot();
+        int dhWaterId = dhLods.isEmpty() || !RtMaterialRegistry.INSTANCE.isReady() ? 0
+                : RtMaterialRegistry.INSTANCE.requireSnapshot().waterId();
+        for (var lod : dhLods) {
+            beginBuildIfNeeded(ctx, build);
+            long geometry = lod.geometry.deviceAddress;
+            writeTableEntry(build, geometry, 0L, dhMaterialAddress, 0L, 0f, 0f, 0f, new int[]{0, 0});
+            long entry = build.tableBase + (long) build.count * TABLE_ENTRY_BYTES;
+            // rigidDisp's 16 bytes carry the coverage grid's device address, packed as one long.
+            MemoryUtil.memPutLong(entry + 32, dhCoverageAddress);
+            MemoryUtil.memPutInt(entry + 56, dhAtlasSlot);  // reserved.x: block-ratio atlas slot
+            MemoryUtil.memPutInt(entry + 60, dhWaterId);    // reserved.y: water material record
+            build.instances.add(new RtAccel.Instance(
+                    translationTransform((float) ((double) lod.snapshot.minBlockX() - rbx),
+                            lod.snapshot.minY() - rby,
+                            (float) ((double) lod.snapshot.minBlockZ() - rbz)),
+                    lod.build.accel().deviceAddress, ENTITY_BIT | build.count, MASK_ALL,
+                    RtAccel.SBT_DH_OFFSET));
+            build.count++;
+        }
+        RtFrameStats.FRAME.count("dhLodInstances", dhLods.size());
         evictStaleAccels(ctx);
         evictStaleBes(ctx);
         RtFrameStats.FRAME.count("entityRetainedGeometryBytes", retainedGeometryBytes);
@@ -2149,7 +2200,7 @@ public final class RtEntities {
     }
 
     private void ensureResources(RtContext ctx) {
-        int requiredCapacity = maxEntities();
+        int requiredCapacity = maxEntities() + RtDhLods.MAX_SECTIONS;
         if (tableRing != null && tableCapacity >= requiredCapacity) {
             return;
         }
@@ -2164,8 +2215,8 @@ public final class RtEntities {
         int storage = org.lwjgl.vulkan.VK10.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
         tableRing = new TableSlot[TABLE_RING];
         for (int i = 0; i < TABLE_RING; i++) {
-            tableRing[i] = new TableSlot(ctx.createBuffer((long) requiredCapacity * TABLE_ENTRY_BYTES,
-                    storage, true, "entity geometry table ring " + i));
+            tableRing[i] = new TableSlot(ctx.createBuffer((long) requiredCapacity * TABLE_ENTRY_BYTES
+                    + DH_COVERAGE_BYTES, storage, true, "entity geometry table ring " + i));
         }
         tableCapacity = requiredCapacity;
     }
@@ -2177,6 +2228,13 @@ public final class RtEntities {
 
     /** Free the geometry-table ring and entity resources (teardown; caller has idled the device). */
     public void shutdown() {
+        RtDhLods.INSTANCE.shutdown();
+        if (Minecraft.getInstance().level == null) {
+            // Quit to the title: the captured DH snapshots describe a world that no longer exists. A
+            // device teardown inside a world must keep them, or sections DH already built would never
+            // reappear.
+            DhLodCapture.clear();
+        }
         for (FrameLists lists : frameLists) {
             lists.releaseDeferred();
             lists.destroyPersistent();

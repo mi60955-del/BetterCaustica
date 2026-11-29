@@ -54,12 +54,13 @@ final class RtLightGridManager {
      * generation at a time, so callers must only invoke this while {@link #isIdle()}.
      */
     void request(RtContext ctx, Collection<RtLightHierarchy.SectionInput> sections,
-                 int rebaseX, int rebaseY, int rebaseZ) {
+                 int rebaseX, int rebaseY, int rebaseZ, boolean buildAliases) {
         if (!isIdle()) {
             throw new IllegalStateException(
                     "RtLightGridManager.request() called while a generation is still in flight");
         }
-        Input input = new Input(List.copyOf(sections), published.spans, rebaseX, rebaseY, rebaseZ);
+        Input input = new Input(List.copyOf(sections), published.spans, rebaseX, rebaseY, rebaseZ,
+                buildAliases);
         long requestId;
         synchronized (buildLock) {
             requestId = ++latestRequest;
@@ -144,6 +145,7 @@ final class RtLightGridManager {
             RtLightHierarchy.Data data = RtLightHierarchy.build(request.input.sections,
                     request.input.previous,
                     request.input.rebaseX, request.input.rebaseY, request.input.rebaseZ,
+                    request.input.buildAliases,
                     () -> !isLatest(request.requestId));
             if (isLatest(request.requestId)) {
                 if (data.lightCount() == 0) {
@@ -177,11 +179,16 @@ final class RtLightGridManager {
 
             long cursor = upload.mapped + layout.lightOffset;
             MemoryUtil.memFloatBuffer(cursor, data.packedLights().length).put(data.packedLights());
+            // Zero the pick tables before filling the entries that exist, so an unbuilt table decodes to a
+            // light index inside the buffer instead of to whatever the upload buffer happened to hold.
+            long aliasBytes = Layout.aliasRegionBytes(data);
             cursor = upload.mapped + layout.globalAliasOffset;
+            MemoryUtil.memSet(cursor, 0, aliasBytes);
             writeAliases(cursor, data.globalAliases());
             RtLightGrid.Data grid = layout.hasGrid ? data.grid() : null;
             if (grid != null) {
                 cursor = upload.mapped + layout.localAliasOffset;
+                MemoryUtil.memSet(cursor, 0, aliasBytes);
                 writeAliases(cursor, data.localAliases());
                 cursor = upload.mapped + layout.cellOffset;
                 for (int i = 0; i < grid.cellOffsets().length; i++) {
@@ -266,7 +273,7 @@ final class RtLightGridManager {
                 grid != null ? grid.originZ() : 0, grid != null ? grid.dimX() : 0,
                 grid != null ? grid.dimY() : 0, grid != null ? grid.dimZ() : 0,
                 uploaded.data.rebaseX(), uploaded.data.rebaseY(), uploaded.data.rebaseZ(),
-                uploaded.requestId);
+                uploaded.requestId, uploaded.data.globalAliases().aliasIndices().length > 0);
         PublishedState old = published;
         // The executor's host-side timeline wait only proves that the transfer completed. It does not
         // establish device-memory visibility from the async queue to the graphics queue. Publish the
@@ -393,18 +400,19 @@ final class RtLightGridManager {
 
     private record Input(List<RtLightHierarchy.SectionInput> sections,
                          RtLightHierarchy.LightSpans previous,
-                         int rebaseX, int rebaseY, int rebaseZ) { }
+                         int rebaseX, int rebaseY, int rebaseZ, boolean buildAliases) { }
 
     record PublishedState(RtBuffer arena, Layout layout, int lightCount, int translationCount,
                           float invGlobalPowerSum, RtLightHierarchy.LightSpans spans,
                           int originX, int originY, int originZ, int dimX, int dimY, int dimZ,
-                          int rebaseX, int rebaseY, int rebaseZ, long generation) {
+                          int rebaseX, int rebaseY, int rebaseZ, long generation,
+                          boolean aliasesPresent) {
         private static final PublishedState EMPTY = empty(0L);
 
         private static PublishedState empty(long generation) {
             return new PublishedState(
                     null, Layout.EMPTY, 0, 0, 0.0f, RtLightHierarchy.LightSpans.EMPTY,
-                    0, 0, 0, 0, 0, 0, 0, 0, 0, generation);
+                    0, 0, 0, 0, 0, 0, 0, 0, 0, generation, false);
         }
 
         long lightAddress() { return address(layout.lightOffset); }
@@ -434,16 +442,28 @@ final class RtLightGridManager {
                   long totalBytes, boolean hasGrid) {
         private static final Layout EMPTY = new Layout(0, 0, 0, 0, 0, 0, 0, false);
 
+        /**
+         * Bytes each pick table occupies. A table is one 8-byte entry per light. The regions are laid out at
+         * that size even when the table was not built, so an index decoded from one always stays inside the
+         * light buffer: a zeroed entry means "accept nothing, alias to entry 0", which decodes to the first
+         * light of the range rather than to an arbitrary offset.
+         */
+        static long aliasRegionBytes(RtLightHierarchy.Data data) {
+            return Math.max(Math.max(data.globalAliases().bytes(), data.localAliases().bytes()),
+                    Math.multiplyExact((long) data.lightCount(), 8L));
+        }
+
         static Layout of(RtLightHierarchy.Data data, boolean includeGrid) {
+            long aliasBytes = aliasRegionBytes(data);
             long cursor = 0L;
             long lights = cursor;
             cursor = align16(Math.addExact(cursor, data.lightBytes()));
             long globalAliases = cursor;
-            cursor = align16(Math.addExact(cursor, data.globalAliases().bytes()));
+            cursor = align16(Math.addExact(cursor, aliasBytes));
             long localAliases = 0L, cells = 0L, spans = 0L;
             if (includeGrid) {
                 localAliases = cursor;
-                cursor = align16(Math.addExact(cursor, data.localAliases().bytes()));
+                cursor = align16(Math.addExact(cursor, aliasBytes));
                 cells = cursor;
                 cursor = align16(Math.addExact(cursor, data.grid().cellBytes()));
                 spans = cursor;

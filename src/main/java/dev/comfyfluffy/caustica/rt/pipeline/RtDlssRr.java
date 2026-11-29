@@ -71,6 +71,15 @@ public final class RtDlssRr {
     private RtDlssRr() {
     }
 
+    /**
+     * Drop the denoiser's temporal history on its next evaluation. Used when the traced scene changes
+     * identity rather than moving — the far field appearing or disappearing leaves the history holding
+     * surfaces that no longer exist, which the denoiser would smear across the boundary.
+     */
+    public void requestHistoryReset() {
+        resetHistory = true;
+    }
+
     public boolean isReady() {
         return initialized && !failed && !isNull(feature);
     }

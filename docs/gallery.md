@@ -1,17 +1,10 @@
-# Gallery
+# Gallery 画廊
 
-Screenshots from Caustica running in Minecraft 26.2.
+Screenshots from BetterCaustica running in Minecraft 26.2.
+在 Minecraft 26.2 中运行 BetterCaustica 的截图。
 
-![Caustica screenshot 21:19:56](gallery/2026-07-09_21.19.56.jpg)
+![BetterCaustica screenshot 1](gallery/2026-11-28_13.37.36.jpg)
 
-![Caustica screenshot 21:25:14](gallery/2026-07-09_21.25.14.jpg)
+![BetterCaustica screenshot 2](gallery/2026-11-28_13.48.18.jpg)
 
-![Caustica screenshot 21:28:36](gallery/2026-07-09_21.28.36.jpg)
-
-![Caustica screenshot 21:31:23](gallery/2026-07-09_21.31.23.jpg)
-
-![Caustica screenshot 21:43:39](gallery/2026-07-09_21.43.39.jpg)
-
-![Caustica screenshot 03:49:05](gallery/2026-09-27_03.49.05.jpg)
-
-![Caustica screenshot 00:38:05](gallery/2026-10-01_00.38.05.jpg)
+![BetterCaustica screenshot 3](gallery/2026-11-28_13.52.24.jpg)

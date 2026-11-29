@@ -47,6 +47,8 @@ import static org.lwjgl.vulkan.EXTOpacityMicromap.vkGetMicromapBuildSizesEXT;
 import static org.lwjgl.vulkan.KHRAccelerationStructure.VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR;
 import static org.lwjgl.vulkan.KHRAccelerationStructure.VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
 import static org.lwjgl.vulkan.KHRAccelerationStructure.VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
+import static org.lwjgl.vulkan.KHRAccelerationStructure.VK_GEOMETRY_TYPE_AABBS_KHR;
+import static org.lwjgl.vulkan.KHRAccelerationStructure.VK_GEOMETRY_TYPE_TRIANGLES_KHR;
 import static org.lwjgl.vulkan.KHRAccelerationStructure.VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
 import static org.lwjgl.vulkan.KHRAccelerationStructure.VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR;
 import static org.lwjgl.vulkan.KHRRayTracingPositionFetch.VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_DATA_ACCESS_BIT_KHR;
@@ -105,6 +107,7 @@ public final class RtAccel {
     private final RtBuffer backing;
     private final boolean ownsBacking;
     private OpacityMicromap opacityMicromap;
+    private boolean ownsOpacityMicromap;
     private long compactionQueryPool;
     private final VkDevice vk;
     private boolean destroyed;
@@ -125,6 +128,18 @@ public final class RtAccel {
         this.backing = backing;
         this.ownsBacking = ownsBacking;
         this.opacityMicromap = opacityMicromap;
+        this.ownsOpacityMicromap = opacityMicromap != null;
+    }
+
+    /**
+     * Reference a section's cutout micromap from a second acceleration structure without taking ownership
+     * of it. A section's foliage geometry is rebuilt every frame from a moving vertex buffer while its
+     * triangles, their order and therefore their micromap stay the same, so one micromap is shared by the
+     * static foliage BLAS and every rebuild of it.
+     */
+    void borrowOpacityMicromap(OpacityMicromap shared) {
+        this.opacityMicromap = shared;
+        this.ownsOpacityMicromap = false;
     }
 
     public void destroy() {
@@ -135,7 +150,9 @@ public final class RtAccel {
             vkDestroyAccelerationStructureKHR(vk, handle, null);
         }
         if (opacityMicromap != null) {
-            opacityMicromap.destroy();
+            if (ownsOpacityMicromap) {
+                opacityMicromap.destroy();
+            }
             opacityMicromap = null;
         }
         if (compactionQueryPool != 0L) {
@@ -184,7 +201,7 @@ public final class RtAccel {
         dst[offset + 1] = (byte) (value >>> 8);
     }
 
-    private static final class OpacityMicromap {
+    public static final class OpacityMicromap {
         final VkDevice vk;
         final long handle;
         final RtBuffer backing;
@@ -266,7 +283,8 @@ public final class RtAccel {
         private final String label;
         // Refit support. {@code updatable} = built with ALLOW_UPDATE (so it can be refit later);
         // {@code update} = this recorded op is an in-place UPDATE (refit) rather than a full BUILD.
-        // Set for the entity refit path; false for terrain + transient block entities.
+        // Set by the entity refit path and the foliage ring slots; false for terrain sections, whose
+        // rebuild allocates a new structure, and for transient block entities.
         private final boolean updatable;
         private final boolean update;
         // Terrain multi-geometry split (any-hit opt): one geometry per material bucket, in the fixed packed
@@ -279,18 +297,28 @@ public final class RtAccel {
         private final int[] terrainTris; // per-bucket triangle counts in TERRAIN_BUCKETS order (null if !terrainSplit)
         private final boolean entitySplit;
         private final int[] entityTris; // opaque/any-hit counts (null if !entitySplit)
+        /**
+         * AABB geometry instead of triangles: the build input is a caller-owned array of 32-byte
+         * rectangles and the primitive count is {@code triangleCount}. Its BLAS is hit through the
+         * procedural SBT records, which run the intersection shader.
+         */
+        private boolean proceduralAabbs;
         private final OpacityMicromap opacityMicromap; // optional, terrain cutout bucket only
+        // True when THIS op created the micromap from input data and so must record its build. False when
+        // the micromap already exists — a foliage rebuild reuses the section's micromap, whose triangle
+        // mapping cannot change while the topology is fixed.
+        private final boolean rebuildMicromap;
 
         private PreparedBlas(RtAccel accel, RtBuffer scratch, RtBuffer externalBacking, long vertexAddr, long indexAddr,
                              int maxVertex, int triangleCount, boolean opaque, String label, boolean updatable, boolean update) {
             this(accel, scratch, externalBacking, vertexAddr, indexAddr, maxVertex, triangleCount, opaque, label,
-                    updatable, update, false, null, false, null, null);
+                    updatable, update, false, null, false, null, null, false);
         }
 
         private PreparedBlas(RtAccel accel, RtBuffer scratch, RtBuffer externalBacking, long vertexAddr, long indexAddr,
                              int maxVertex, int triangleCount, boolean opaque, String label, boolean updatable, boolean update,
                              boolean terrainSplit, int[] terrainTris, boolean entitySplit, int[] entityTris,
-                             OpacityMicromap opacityMicromap) {
+                             OpacityMicromap opacityMicromap, boolean rebuildMicromap) {
             this.accel = accel;
             this.scratch = scratch;
             this.externalBacking = externalBacking;
@@ -307,17 +335,55 @@ public final class RtAccel {
             this.entitySplit = entitySplit;
             this.entityTris = entityTris;
             this.opacityMicromap = opacityMicromap;
+            this.rebuildMicromap = rebuildMicromap;
         }
 
         /** A terrain section BLAS split into fixed per-bucket geometries in {@link RtAccel#TERRAIN_BUCKETS} order. */
         static PreparedBlas terrain(RtAccel accel, RtBuffer scratch, RtBuffer externalBacking, long vertexAddr, long indexAddr, int maxVertex,
                                     int[] terrainTris, OpacityMicromap opacityMicromap, String label) {
+            return terrain(accel, scratch, externalBacking, vertexAddr, indexAddr, maxVertex, terrainTris,
+                    opacityMicromap, opacityMicromap != null, label);
+        }
+
+        static PreparedBlas terrain(RtAccel accel, RtBuffer scratch, RtBuffer externalBacking, long vertexAddr, long indexAddr,
+                                    int maxVertex, int[] terrainTris, OpacityMicromap opacityMicromap,
+                                    boolean rebuildMicromap, String label) {
             int total = 0;
             for (int t : terrainTris) {
                 total += t;
             }
             return new PreparedBlas(accel, scratch, externalBacking, vertexAddr, indexAddr, maxVertex,
-                    total, false, label, false, false, true, terrainTris, false, null, opacityMicromap);
+                    total, false, label, false, false, true, terrainTris, false, null, opacityMicromap,
+                    rebuildMicromap);
+        }
+
+        /**
+         * The BUILD of a terrain-split structure that later frames refit in place. Built with
+         * ALLOW_UPDATE, so its flags must stay identical on every UPDATE over it.
+         */
+        static PreparedBlas terrainUpdatable(RtAccel accel, RtBuffer scratch, long vertexAddr, long indexAddr,
+                                             int maxVertex, int[] terrainTris, OpacityMicromap opacityMicromap,
+                                             String label) {
+            return new PreparedBlas(accel, scratch, null, vertexAddr, indexAddr, maxVertex,
+                    triangleTotal(terrainTris), false, label, true, false, true, terrainTris, false, null,
+                    opacityMicromap, false);
+        }
+
+        /** An in-place UPDATE of a {@link #terrainUpdatable} structure; its counts and geometry must match. */
+        static PreparedBlas terrainUpdate(RtAccel accel, RtBuffer scratch, long vertexAddr, long indexAddr,
+                                          int maxVertex, int[] terrainTris, OpacityMicromap opacityMicromap,
+                                          String label) {
+            return new PreparedBlas(accel, scratch, null, vertexAddr, indexAddr, maxVertex,
+                    triangleTotal(terrainTris), false, label, true, true, true, terrainTris, false, null,
+                    opacityMicromap, false);
+        }
+
+        private static int triangleTotal(int[] bucketTris) {
+            int total = 0;
+            for (int t : bucketTris) {
+                total += t;
+            }
+            return total;
         }
 
         static PreparedBlas entity(RtAccel accel, RtBuffer scratch, RtBuffer externalBacking, long vertexAddr,
@@ -326,7 +392,12 @@ public final class RtAccel {
             int total = 0;
             for (int t : entityTris) total += t;
             return new PreparedBlas(accel, scratch, externalBacking, vertexAddr, indexAddr, maxVertex,
-                    total, false, label, updatable, update, false, null, true, entityTris, null);
+                    total, false, label, updatable, update, false, null, true, entityTris, null, false);
+        }
+
+        /** The cutout micromap this op built or reuses, or null. */
+        public OpacityMicromap opacityMicromap() {
+            return opacityMicromap;
         }
 
         public boolean requestsCompaction() {
@@ -347,6 +418,13 @@ public final class RtAccel {
     public static final int BUCKET_TRANSLUCENT = 2;
     public static final int BUCKET_WATER = 3;
     public static final int TERRAIN_BUCKETS = 4;
+    /**
+     * Vertex-buffer copies per section for the foliage ring: slot 0 is the meshed geometry the section's
+     * static structure traces, and the rest are rewritten by the wind. A rebuild at frame N traces the slot
+     * written this frame while the previous frames still fetch their triangles from the slots they wrote,
+     * so there must be at least as many moving slots as frames that can be in flight.
+     */
+    public static final int FOLIAGE_VERTEX_RING = 5;
     /** Entity BLAS geometries: opaque bypasses any-hit; everything else shares one any-hit geometry. */
     public static final int ENTITY_BUCKET_OPAQUE = 0;
     public static final int ENTITY_BUCKET_ANY_HIT = 1;
@@ -356,7 +434,13 @@ public final class RtAccel {
     public static final int SBT_TERRAIN_RADIANCE_OFFSET = SBT_RAY_RADIANCE * TERRAIN_BUCKETS;
     public static final int SBT_TERRAIN_SHADOW_OFFSET = SBT_RAY_SHADOW * TERRAIN_BUCKETS;
     public static final int SBT_ENTITY_OFFSET = TERRAIN_BUCKETS * 2;
-    public static final int SBT_HIT_GROUP_COUNT = SBT_ENTITY_OFFSET + TERRAIN_BUCKETS * 2;
+    /**
+     * First SBT record of the Distant Horizons procedural groups. Every DH instance names this record
+     * explicitly, and the eight records that follow it are created identical, so a ray type's own SBT
+     * offset still lands on the same three DH stages instead of reaching into an entity record.
+     */
+    public static final int SBT_DH_OFFSET = SBT_ENTITY_OFFSET + TERRAIN_BUCKETS * 2;
+    public static final int SBT_HIT_GROUP_COUNT = SBT_DH_OFFSET + TERRAIN_BUCKETS * 2;
 
     /**
      * Result of {@link #prepareUpdatableBlasBuild}: the per-frame BUILD op to record, plus the persistent
@@ -413,8 +497,10 @@ public final class RtAccel {
         RtAccel accel = null;
         try (MemoryStack stack = MemoryStack.stackPush()) {
             opacityMicromap = prepareOpacityMicromap(ctx, opacityMicromapInput, debugLabel);
-            VkAccelerationStructureBuildSizesInfoKHR sizes = queryTerrainBlasSizes(vk, stack, positions, indices,
-                    vertexCount, bucketTris, opacityMicromap, compact);
+            VkAccelerationStructureBuildSizesInfoKHR sizes =
+                    VkAccelerationStructureBuildSizesInfoKHR.calloc(stack).sType$Default();
+            queryTerrainBlasSizes(vk, stack, positions.deviceAddress, indices.deviceAddress,
+                    vertexCount, bucketTris, opacityMicromap, compact, false, sizes);
             backing = ctx.createAsyncBuffer(sizes.accelerationStructureSize(), VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR, false,
                     debugLabel + " backing");
             scratch = createScratchBuffer(ctx, sizes.buildScratchSize(), debugLabel + " build scratch");
@@ -442,6 +528,144 @@ public final class RtAccel {
             }
             throw t;
         }
+    }
+
+    /**
+     * Allocate the acceleration structure a section's cutout geometry is traced from when nothing moves
+     * it. It is a terrain-split BLAS with only its cutout bucket filled, over the section's own foliage
+     * vertex/index buffers, so the static world keeps its own structure. {@code ommInput} builds the
+     * micromap every structure over this topology shares: the triangles, their order and their sprite
+     * cutouts do not change when only the vertices move.
+     *
+     * <p>This one is deliberately not ALLOW_UPDATE: it traces slot 0 of the vertex ring, which the wind
+     * never writes, so it is built once and only ever read. The moving slots have their own updatable
+     * structures; see {@link #prepareFoliageSlot}.
+     */
+    public static PreparedBlas prepareFoliageBlas(RtContext ctx, long vertexAddr, int vertexCount,
+                                                  long indexAddr, int[] asTris,
+                                                  OpacityMicromapInput ommInput, String label) {
+        VkDevice vk = ctx.vk();
+        String debugLabel = labelOr(label, "foliage BLAS");
+        OpacityMicromap opacityMicromap = null;
+        RtBuffer backing = null;
+        RtBuffer scratch = null;
+        RtAccel accel = null;
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            opacityMicromap = prepareOpacityMicromap(ctx, ommInput, debugLabel);
+            VkAccelerationStructureBuildSizesInfoKHR sizes =
+                    VkAccelerationStructureBuildSizesInfoKHR.calloc(stack).sType$Default();
+            queryTerrainBlasSizes(vk, stack, vertexAddr, indexAddr, vertexCount, asTris, opacityMicromap,
+                    false, false, sizes);
+            backing = ctx.createAsyncBuffer(sizes.accelerationStructureSize(),
+                    VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR, false, debugLabel + " backing");
+            scratch = createScratchBuffer(ctx, sizes.buildScratchSize(), debugLabel + " build scratch");
+            accel = createBlasOn(ctx, stack, backing, sizes.accelerationStructureSize(), true, debugLabel);
+            if (opacityMicromap != null) {
+                accel.borrowOpacityMicromap(opacityMicromap);
+            }
+            return PreparedBlas.terrain(accel, scratch, null, vertexAddr, indexAddr, vertexCount - 1, asTris,
+                    opacityMicromap, opacityMicromap != null, debugLabel);
+        } catch (Throwable t) {
+            if (accel != null) {
+                accel.destroy();
+                if (scratch != null) scratch.destroy();
+            } else {
+                if (scratch != null) scratch.destroy();
+                if (backing != null) backing.destroy();
+                if (opacityMicromap != null) opacityMicromap.destroy();
+            }
+            throw t;
+        }
+    }
+
+    /**
+     * One vertex-ring slot's persistent cutout structure: the first ALLOW_UPDATE BUILD to record, the
+     * structure itself, the update scratch a refit reuses, and the build scratch size a later rebuild is
+     * prepared from. The caller keeps the structure and the update scratch for as long as the section
+     * lives; only {@code op}'s build scratch is transient.
+     */
+    public record FoliageSlotBuild(PreparedBlas op, RtAccel accel, RtBuffer updateScratch,
+                                   long buildScratchSize) {
+    }
+
+    /**
+     * Allocate a persistent, updatable cutout structure for one vertex-ring slot of one section and
+     * prepare its first BUILD. {@code sizes} caches {structure, build scratch, update scratch} across the
+     * slots of the same section, whose topology is identical, so the driver is queried once per section.
+     * {@code shared} is the section's cutout micromap: only the vertices move, so an UPDATE references the
+     * same micromap and never rebuilds it.
+     */
+    public static FoliageSlotBuild prepareFoliageSlot(RtContext ctx, long vertexAddr, int vertexCount,
+                                                      long indexAddr, int[] asTris, OpacityMicromap shared,
+                                                      long[] sizes, String label) {
+        VkDevice vk = ctx.vk();
+        String debugLabel = labelOr(label, "foliage slot");
+        RtBuffer backing = null;
+        RtBuffer buildScratch = null;
+        RtBuffer updateScratch = null;
+        RtAccel accel = null;
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            if (sizes[0] <= 0L) {
+                VkAccelerationStructureBuildSizesInfoKHR queried =
+                        VkAccelerationStructureBuildSizesInfoKHR.calloc(stack).sType$Default();
+                queryTerrainBlasSizes(vk, stack, vertexAddr, indexAddr, vertexCount, asTris, shared,
+                        false, true, queried);
+                sizes[0] = queried.accelerationStructureSize();
+                sizes[1] = queried.buildScratchSize();
+                sizes[2] = queried.updateScratchSize();
+            }
+            backing = ctx.createBuffer(sizes[0], VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR,
+                    false, debugLabel + " backing");
+            buildScratch = createScratchBuffer(ctx, sizes[1], debugLabel + " build scratch");
+            updateScratch = createScratchBuffer(ctx, sizes[2], debugLabel + " update scratch");
+            accel = createBlasOn(ctx, stack, backing, sizes[0], true, debugLabel);
+            if (shared != null) {
+                accel.borrowOpacityMicromap(shared);
+            }
+            PreparedBlas op = PreparedBlas.terrainUpdatable(accel, buildScratch, vertexAddr, indexAddr,
+                    vertexCount - 1, asTris, shared, debugLabel);
+            return new FoliageSlotBuild(op, accel, updateScratch, sizes[1]);
+        } catch (Throwable t) {
+            if (accel != null) {
+                accel.destroy(); // owns its backing
+            } else if (backing != null) {
+                backing.destroy();
+            }
+            if (updateScratch != null) updateScratch.destroy();
+            if (buildScratch != null) buildScratch.destroy();
+            throw t;
+        }
+    }
+
+    /**
+     * Prepare an in-place refit of a foliage slot's structure after its vertices were rewritten. The
+     * topology never changes, so this is an UPDATE over the same structure, using the slot's persistent
+     * update scratch. The ring's slot wait guarantees the previous frame that traced this structure has
+     * completed before it is written.
+     */
+    public static PreparedBlas refitFoliageSlot(RtAccel accel, RtBuffer scratch, long vertexAddr, int vertexCount,
+                                                long indexAddr, int[] asTris, OpacityMicromap shared, String label) {
+        return PreparedBlas.terrainUpdate(accel, scratch, vertexAddr, indexAddr, vertexCount - 1, asTris,
+                shared, labelOr(label, "foliage slot refit"));
+    }
+
+    /**
+     * Prepare a full BUILD over an existing foliage slot structure: the periodic refresh that bounds the
+     * BVH-quality loss repeated refits cause. The build scratch is transient — release it with
+     * {@link #freeTransientScratch} once the frame that recorded the build completes.
+     */
+    public static PreparedBlas rebuildFoliageSlot(RtContext ctx, RtAccel accel, long vertexAddr, int vertexCount,
+                                                  long indexAddr, int[] asTris, OpacityMicromap shared,
+                                                  long buildScratchSize, String label) {
+        String debugLabel = labelOr(label, "foliage slot rebuild");
+        RtBuffer scratch = createScratchBuffer(ctx, buildScratchSize, debugLabel + " build scratch");
+        return PreparedBlas.terrainUpdatable(accel, scratch, vertexAddr, indexAddr, vertexCount - 1, asTris,
+                shared, debugLabel);
+    }
+
+    /** Release an op's transient build scratch; the structure it was built into is caller-owned. */
+    public static void freeTransientScratch(PreparedBlas blas) {
+        blas.scratch.destroy();
     }
 
     /**
@@ -603,6 +827,75 @@ public final class RtAccel {
                                                                    long indexAddr, int[] bucketTris, String label) {
         PreparedBlas op = prepareEntityBlas(ctx, vertexAddr, vertexCount, indexAddr, bucketTris, label);
         return new PersistentBuild(op, op.accel, op.externalBacking, op.scratch);
+    }
+
+    private static VkAccelerationStructureGeometryKHR.Buffer aabbGeometry(MemoryStack stack, long address) {
+        VkAccelerationStructureGeometryKHR.Buffer geometry = VkAccelerationStructureGeometryKHR.calloc(1, stack);
+        geometry.get(0).sType$Default().geometryType(VK_GEOMETRY_TYPE_AABBS_KHR)
+                .flags(VK_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT_KHR);
+        var aabbs = geometry.get(0).geometry().aabbs();
+        aabbs.sType$Default().stride(32).data().deviceAddress(address);
+        return geometry;
+    }
+
+    private static VkAccelerationStructureBuildSizesInfoKHR aabbBuildSizes(RtContext ctx, MemoryStack stack, int count) {
+        VkAccelerationStructureBuildGeometryInfoKHR.Buffer build =
+                VkAccelerationStructureBuildGeometryInfoKHR.calloc(1, stack);
+        build.sType$Default().type(VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR)
+                .flags(VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR)
+                .mode(VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR).geometryCount(1)
+                .pGeometries(aabbGeometry(stack, 0L));
+        VkAccelerationStructureBuildSizesInfoKHR sizes =
+                VkAccelerationStructureBuildSizesInfoKHR.calloc(stack).sType$Default();
+        vkGetAccelerationStructureBuildSizesKHR(ctx.vk(), VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+                build.get(0), stack.ints(count), sizes);
+        return sizes;
+    }
+
+    /**
+     * Exact driver allocation of one rectangle BLAS before anything is allocated: the LOD budget admits
+     * sections against this number instead of a per-quad estimate, so a section that would not fit is
+     * refused before its geometry buffer exists.
+     */
+    public static long dhBuildBytes(RtContext ctx, int count) {
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            VkAccelerationStructureBuildSizesInfoKHR sizes = aabbBuildSizes(ctx, stack, count);
+            return sizes.accelerationStructureSize()
+                    + Math.max(sizes.buildScratchSize(), ctx.accelerationStructureScratchAlignment());
+        }
+    }
+
+    /**
+     * Immutable BLAS over exact Distant Horizons rectangles: the caller's 32-byte records are both the
+     * build input and the hit shaders' data. Its build joins the frame's batched BLAS list like any
+     * other, and the caller owns {@code backing} so it can be freed with the rest of a section.
+     */
+    public static PersistentBuild prepareDhBlasBuild(RtContext ctx, long address, int count, String label) {
+        String debugLabel = labelOr(label, "DH rectangle BLAS");
+        RtBuffer backing = null;
+        RtBuffer scratch = null;
+        RtAccel accel = null;
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            VkAccelerationStructureBuildSizesInfoKHR sizes = aabbBuildSizes(ctx, stack, count);
+            backing = ctx.createBuffer(sizes.accelerationStructureSize(),
+                    VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR, false, debugLabel + " backing");
+            scratch = createScratchBuffer(ctx, sizes.buildScratchSize(), debugLabel + " build scratch");
+            accel = createBlasOn(ctx, stack, backing, sizes.accelerationStructureSize(), false, debugLabel);
+            PreparedBlas op = new PreparedBlas(accel, scratch, backing, address, 0L, 0, count, false,
+                    debugLabel, false, false);
+            op.proceduralAabbs = true;
+            return new PersistentBuild(op, accel, backing, scratch);
+        } catch (Throwable failure) {
+            if (accel != null) {
+                destroyEntityAccel(accel, backing);
+            } else if (backing != null) {
+                backing.destroy();
+            }
+            if (scratch != null) {
+                scratch.destroy();
+            }
+            throw failure;
+        }
     }
 
     /**
@@ -901,24 +1194,28 @@ public final class RtAccel {
         return bucketTris.length;
     }
 
-    private static VkAccelerationStructureBuildSizesInfoKHR queryTerrainBlasSizes(VkDevice vk, MemoryStack stack, RtBuffer positions,
-                                                                                  RtBuffer indices, int vertexCount, int[] bucketTris,
-                                                                                  OpacityMicromap opacityMicromap, boolean compact) {
-        VkAccelerationStructureGeometryKHR.Buffer geom = terrainGeometries(stack, positions.deviceAddress, indices.deviceAddress,
+    /**
+     * Query a terrain-split structure's sizes into {@code sizes}. {@code allowUpdate} asks for the
+     * ALLOW_UPDATE build variant (the foliage ring slots that refit in place); the flags here must match
+     * the ones the build and every later UPDATE record, since a refit requires an identical flag set.
+     */
+    private static void queryTerrainBlasSizes(VkDevice vk, MemoryStack stack, long vertexAddr, long indexAddr,
+                                              int vertexCount, int[] bucketTris, OpacityMicromap opacityMicromap,
+                                              boolean compact, boolean allowUpdate,
+                                              VkAccelerationStructureBuildSizesInfoKHR sizes) {
+        VkAccelerationStructureGeometryKHR.Buffer geom = terrainGeometries(stack, vertexAddr, indexAddr,
                 vertexCount, bucketTris, opacityMicromap);
         VkAccelerationStructureBuildGeometryInfoKHR.Buffer build = VkAccelerationStructureBuildGeometryInfoKHR.calloc(1, stack);
         build.sType$Default().type(VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR)
-                .flags(buildFlags(false) | (compact ? VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR : 0))
+                .flags(buildFlags(allowUpdate) | (compact ? VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR : 0))
                 .mode(VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR).geometryCount(geom.capacity()).pGeometries(geom);
         java.nio.IntBuffer maxPrims = stack.mallocInt(geom.capacity());
         for (int tris : bucketTris) {
             maxPrims.put(tris);
         }
         maxPrims.flip();
-        VkAccelerationStructureBuildSizesInfoKHR sizes = VkAccelerationStructureBuildSizesInfoKHR.calloc(stack).sType$Default();
         vkGetAccelerationStructureBuildSizesKHR(vk, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
                 build.get(0), maxPrims, sizes);
-        return sizes;
     }
 
     /**
@@ -1170,10 +1467,15 @@ public final class RtAccel {
             recordEntityBlasBuild(ctx, cmd, stack, b);
             return;
         }
-        VkAccelerationStructureGeometryKHR.Buffer geom = triangleGeometry(stack, b.vertexAddr, b.indexAddr, b.maxVertex + 1, b.opaque);
+        VkAccelerationStructureGeometryKHR.Buffer geom = b.proceduralAabbs
+                ? aabbGeometry(stack, b.vertexAddr)
+                : triangleGeometry(stack, b.vertexAddr, b.indexAddr, b.maxVertex + 1, b.opaque);
         VkAccelerationStructureBuildGeometryInfoKHR.Buffer build = VkAccelerationStructureBuildGeometryInfoKHR.calloc(1, stack);
         build.sType$Default().type(VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR)
-                .flags(buildFlags(b.updatable))
+                // Rectangle BLASes are immutable and never refit, so they take the plain fast-trace flag
+                // rather than the triangle path's position-fetch flag.
+                .flags(b.proceduralAabbs ? VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR
+                        : buildFlags(b.updatable))
                 .mode(b.update ? VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR : VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR)
                 .geometryCount(1).pGeometries(geom)
                 .dstAccelerationStructure(b.accel.handle);
@@ -1210,14 +1512,19 @@ public final class RtAccel {
         vkCmdBuildAccelerationStructuresKHR(cmd, build, ppRanges);
     }
 
-    /** Record a terrain section's two-geometry (opaque + alpha) BUILD. Always a fresh BUILD — terrain
-     *  sections are never refit in place (re-extraction allocates a new BLAS), so no UPDATE branch. */
+    /**
+     * Record a terrain-split structure's BUILD, or an in-place UPDATE when the caller refits a foliage
+     * slot. Only foliage refits: terrain sections are replaced wholesale when re-extracted, and a refit
+     * requires the same geometry, counts and flags as the ALLOW_UPDATE build it reads and writes.
+     */
     private static void recordTerrainBlasBuild(RtContext ctx, VkCommandBuffer cmd, MemoryStack stack, PreparedBlas b) {
-        boolean compact = b.requestsCompaction();
+        boolean compact = b.requestsCompaction() && !b.update;
         if (compact) {
             VK10.vkCmdResetQueryPool(cmd, b.accel.compactionQueryPool, 0, 1);
         }
-        if (b.opacityMicromap != null) {
+        // A refit never rebuilds the micromap: only the vertices moved, so the triangle mapping is the
+        // same one the shared micromap already describes.
+        if (!b.update && b.opacityMicromap != null && b.rebuildMicromap) {
             recordMicromapBuild(cmd, stack, b.opacityMicromap);
             micromapBuildBarrier(cmd, stack);
         }
@@ -1225,10 +1532,14 @@ public final class RtAccel {
                 b.maxVertex + 1, b.terrainTris, b.opacityMicromap);
         VkAccelerationStructureBuildGeometryInfoKHR.Buffer build = VkAccelerationStructureBuildGeometryInfoKHR.calloc(1, stack);
         build.sType$Default().type(VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR)
-                .flags(buildFlags(false) | (compact ? VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR : 0))
-                .mode(VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR)
+                .flags(buildFlags(b.updatable) | (compact ? VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR : 0))
+                .mode(b.update ? VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR
+                        : VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR)
                 .geometryCount(geom.capacity()).pGeometries(geom)
                 .dstAccelerationStructure(b.accel.handle);
+        if (b.update) {
+            build.get(0).srcAccelerationStructure(b.accel.handle);
+        }
         build.get(0).scratchData().deviceAddress(scratchAddress(ctx, b.scratch));
         VkAccelerationStructureBuildRangeInfoKHR.Buffer range = terrainBuildRanges(stack, b.terrainTris);
         PointerBuffer ppRange = stack.mallocPointer(1).put(0, range.address());

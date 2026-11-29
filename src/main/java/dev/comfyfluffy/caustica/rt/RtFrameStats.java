@@ -14,6 +14,8 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import net.fabricmc.loader.api.FabricLoader;
 
 /**
@@ -62,6 +64,7 @@ public final class RtFrameStats {
                     "entity.blockEntities",
                     "entity.particles",
                     "entity.blasRecord",
+                    "foliage.blasRecord",
                     "frame.prepareTlas",
                     "frame.recordTlas",
                     "frame.trace",
@@ -69,12 +72,18 @@ public final class RtFrameStats {
                     // Wavefront trace and downstream debug stages.
                     "frame.tracePrimary",
                     "frame.traceIndirect",
+                    // Sits between the two trace stages: it reads the guides the primary pass wrote and
+                    // publishes the distributions the indirect pass samples.
+                    "frame.neeAtBake",
+                    "frame.focusMeter",
                     "frame.exposure",
                     "frame.dlssRr",
                     "frame.upscale",
                     "frame.rain",
                     "frame.bloom",
+                    "frame.lens",
                     "frame.displayMap",
+                    "frame.dofPost",
                     "frame.sharpen",
                     "frame.debugPresent",
                     "frame.copyOutput"
@@ -94,10 +103,14 @@ public final class RtFrameStats {
                     "entityGraphicsWaitNanos", "entityMotionFlushes", "entityTableFlushes",
                     "entityBlockEntityRetirements", "entitySlotRetirements", "entityTableRetirements",
                     "dhLodRegionsDesired", "dhLodQueries", "dhLodQueryMicros", "dhLodBuildsCompleted",
-                    "dhLodPublished"},
+                    "dhLodPublished", "dhLodInstances",
+                    // GPU-side indirect counters, copied back one frame later by RtTraceStats.
+                    "risPrimaryFailBp", "risBackupRescueBp", "shadowRaysMilliPerPixel"},
             true);
 
     private static final List<GarbageCollectorMXBean> GC_BEANS = ManagementFactory.getGarbageCollectorMXBeans();
+    /** Names already reported as missing, so a misnamed reading costs one warning, not one per frame. */
+    private static final Set<String> UNKNOWN_NAMES = ConcurrentHashMap.newKeySet();
 
     private static long gcCollections() {
         long total = 0;
@@ -200,6 +213,9 @@ public final class RtFrameStats {
                 return Scope.NOOP;
             }
             int idx = indexOf(stageIndices, stageName);
+            if (idx < 0) {
+                return Scope.NOOP;
+            }
             long start = System.nanoTime();
             return () -> stageNanos[idx] += System.nanoTime() - start;
         }
@@ -217,7 +233,10 @@ public final class RtFrameStats {
             if (startNanos == 0L) {
                 return;
             }
-            stageNanos[indexOf(stageIndices, stageName)] += System.nanoTime() - startNanos;
+            int idx = indexOf(stageIndices, stageName);
+            if (idx >= 0) {
+                stageNanos[idx] += System.nanoTime() - startNanos;
+            }
         }
 
         /** Add to a named counter for the current frame. */
@@ -225,7 +244,10 @@ public final class RtFrameStats {
             if (!enabled() || !active || delta == 0) {
                 return;
             }
-            counters[indexOf(counterIndices, counterName)] += delta;
+            int idx = indexOf(counterIndices, counterName);
+            if (idx >= 0) {
+                counters[idx] += delta;
+            }
         }
 
         /** Finish the current frame: record it into the rolling median and log a hitch line if it's slow. */
@@ -358,12 +380,20 @@ public final class RtFrameStats {
             return result;
         }
 
+        /**
+         * Column index for a stage or counter name, or -1 when this profile has no such column.
+         * Instrumentation must never abort a frame: a reading whose name is missing from the column list
+         * is dropped with one warning instead of failing the renderer that reported it.
+         */
         private static int indexOf(Map<String, Integer> indices, String name) {
             Integer index = indices.get(name);
-            if (index == null) {
-                throw new IllegalArgumentException("Unknown RtFrameStats name: " + name);
+            if (index != null) {
+                return index;
             }
-            return index;
+            if (UNKNOWN_NAMES.add(name)) {
+                CausticaMod.LOGGER.warn("RtFrameStats has no column named {}; the reading is dropped", name);
+            }
+            return -1;
         }
     }
 }

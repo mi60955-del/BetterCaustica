@@ -36,8 +36,13 @@ abstract class GenerateRtBindings extends DefaultTask {
                     SKY_IRRADIANCE_LUT: "skyIrradianceLut", END_SKY_TEX: "endSkyTex",
                     RESERVOIR_PREV: "reservoirPrev", RESERVOIR_CUR: "reservoirCur",
                     RESERVOIR_SAMPLE_PREV: "reservoirSamplePrev",
-                    RESERVOIR_SAMPLE_CUR: "reservoirSampleCur", VOLUME_DEBUG: "volumeDebug",
-                    CLOUD_NOISE: "cloudNoise",
+                    RESERVOIR_SAMPLE_CUR: "reservoirSampleCur",
+                    RESERVOIR_BACKUP_PREV: "reservoirBackupPrev",
+                    RESERVOIR_BACKUP_CUR: "reservoirBackupCur",
+                    RESERVOIR_BACKUP_SAMPLE_PREV: "reservoirBackupSamplePrev",
+                    RESERVOIR_BACKUP_SAMPLE_CUR: "reservoirBackupSampleCur", VOLUME_DEBUG: "volumeDebug",
+                    ITRP_VOLUME_SHAPE_NOISE: "itrpVolumeShapeNoise",
+                    ITRP_VOLUME_DETAIL_NOISE: "itrpVolumeDetailNoise",
                     FOCUS_DEPTH_PREV: "focusDepthPrev", FOCUS_DEPTH_CUR: "focusDepthCur",
                     INDIRECT_HALF: "indirectHalf", INDIRECT_HALF_DEPTH: "indirectHalfDepth",
                     ENTITY_ALBEDO: "entityAlbedoTex", MATERIAL_SURFACE0: "materialSurface0Tex",
@@ -88,6 +93,10 @@ abstract class GenerateRtBindings extends DefaultTask {
             // combined image samplers in one set, since the pass owns no resources of its own.
             [prefix: "RAIN", source: "pipelines/rain/rain.frag.slang", resources: [
                     DEPTH: "depthImage", SKY_VIEW: "skyViewLut"]],
+            // The NEE-AT bake reprojects the previous frame's feedback through the two screen guides; every
+            // other buffer it touches reaches it as a device address in its push block.
+            [prefix: "NEE_AT", source: "pipelines/nee_at/bake.comp.slang", resources: [
+                    DEPTH: "depthImage", MOTION: "motionImage"]],
             [prefix: "OVERLAY_IMAGE", source: "pipelines/overlay_composite/glow.frag.slang", resources: [VALUE: "sourceImage"]],
             [prefix: "OVERLAY_SAMPLER", source: "pipelines/name_tag/fragment.frag.slang", resources: [VALUE: "fontAtlas"]],
             [prefix: "OVERLAY_TLAS", source: "pipelines/block_outline/fragment.frag.slang", resources: [VALUE: "tlas"]]
@@ -160,8 +169,10 @@ abstract class GenerateRtBindings extends DefaultTask {
                 // only ever loaded — so the descriptor pool has to count them with the other images.
                 def storageImages = guides + ordinary.findAll { suffix, ignored ->
                     suffix in ["OUTPUT", "SKY_IRRADIANCE_LUT", "RESERVOIR_PREV", "RESERVOIR_CUR",
-                               "RESERVOIR_SAMPLE_PREV", "RESERVOIR_SAMPLE_CUR", "VOLUME_DEBUG",
-                               "INDIRECT_HALF", "INDIRECT_HALF_DEPTH"]
+                               "RESERVOIR_SAMPLE_PREV", "RESERVOIR_SAMPLE_CUR",
+                               "RESERVOIR_BACKUP_PREV", "RESERVOIR_BACKUP_CUR",
+                               "RESERVOIR_BACKUP_SAMPLE_PREV", "RESERVOIR_BACKUP_SAMPLE_CUR",
+                               "VOLUME_DEBUG", "INDIRECT_HALF", "INDIRECT_HALF_DEPTH"]
                 }
                 def samplers = ordinary.findAll { suffix, ignored -> suffix != "TLAS" && !storageImages.containsKey(suffix) }
                 constants.WORLD_GUIDE_COUNT = guides.size()

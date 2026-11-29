@@ -26,42 +26,45 @@ import segment;
 import water;
 import trace;
 import volume;
+import itrp_volume;
 import sky;
 import guides;
 
 // Perf switch: true by default, false when built with -DCAUSTICA_NO_VOLUME_PATH. That build compiles the
 // volumetric scatter out of this raygen entirely; it is traced instead of this one on frames where every
 // volumetric switch is off, because code that never executes still costs registers — 5 ms of the frame.
+#ifndef CAUSTICA_VOLUME_PATH
 #ifndef CAUSTICA_NO_VOLUME_PATH
 #define CAUSTICA_VOLUME_PATH true
 #else
 #define CAUSTICA_VOLUME_PATH false
 #endif
+#endif
 
 
 // Volume debug image (debug views 10..13): r fog transmittance along the camera ray, g the fog
-// in-scatter's luminance, b the visible cloud coverage the camera ray reads off the cloud plane, a
-// the cloud-shadow transmittance the sun leg from the camera would ride. The two cloud lanes have
+// in-scatter's luminance, b the deck's density at the midpoint of the ray's slab crossing, a the
+// cloud-shadow transmittance the sun leg from the camera would ride. The two cloud lanes have
 // independent flags, so a shadow-only frame still reports its ground shadow. Gated by
 // WORLD_FLAG_VOLUME_DEBUG, so the ordinary frame never touches this image.
-void writeVolumeDebug(int2 pix, float3 ro, float3 rd, float t, bool allowShadowCull) {
+void writeVolumeDebug(int2 pix, float3 ro, float3 rd, float t, uint seed) {
     if (!CAUSTICA_VOLUME_PATH) {
         volumeDebug[pix] = float4(1.0, 0.0, 0.0, 1.0);
         return;
     }
-    float3 fogT;
-    float3 insc = fogSegmentInScatter(ro, rd, t, pix, allowShadowCull, fogT);
+    float3 fogT = float3(1.0);
+    float3 insc = float3(0.0);
+    uint debugSeed = seed;
+    itrpTransportMedium(ro, rd, t, fogT, insc, debugSeed);
+    itrpFogLayer(ro, rd, t, fogT, insc, debugSeed);
     float cloudDensity = 0.0;
     float cloudShadow = 1.0;
-    if ((worldPush.flags & WORLD_FLAG_CLOUD) != 0u && worldPush.cloud0.x > 0.0) {
-        float tPlane = (cloudBoxMid(worldPush) - ro.y) / rd.y;
-        if (tPlane > 0.0) {
-            cloudDensity = cloudCoverageWorld(ro.xz + rd.xz * tPlane);
-        }
+    uint cloudMode = (worldPush.flags >> WORLD_CLOUD_MODE_SHIFT) & WORLD_CLOUD_MODE_MASK;
+    if (cloudMode != 0u) {
+        cloudDensity = itrpVolumeDensityAt(worldPush, ro, rd);
     }
-    if ((worldPush.flags & WORLD_FLAG_CLOUD_SHADOW) != 0u && worldPush.cloud0.x > 0.0
-            && celestialLight.halfAngle > 0.0) {
-        cloudShadow = cloudShadowTransmittance(ro, celestialLight.dir);
+    if ((worldPush.flags & WORLD_FLAG_CLOUD_SHADOW) != 0u && celestialLight.halfAngle > 0.0) {
+        cloudShadow = itrpCloudShadow(worldPush, ro, celestialLight.dir);
     }
     volumeDebug[pix] = float4(luminance(fogT), luminance(insc), cloudDensity, cloudShadow);
 }
@@ -88,10 +91,8 @@ public PathSegment tracePrimary(PathSegment seg,
     bool showCelestial = seg.showCelestial;
     bool waterWaves = (worldPush.flags & 16u) != 0u;
     bool fogOn = (worldPush.flags & WORLD_FLAG_FOG) != 0u;
-    bool shaftOn = (worldPush.flags & WORLD_FLAG_SHAFTS) != 0u;
     bool waterFogOn = (worldPush.flags & WORLD_FLAG_WATER_FOG) != 0u;
     bool edgeFadeOn = (worldPush.flags & WORLD_FLAG_EDGE_FADE) != 0u;
-    bool cloudOutScatterOn = (worldPush.flags & WORLD_FLAG_CLOUD_OUTSCATTER) != 0u;
     nextRecord = PATH_NO_NEXT;
     prefixInImage = false;
     // Per-pixel specular guide state: only the water interface below sets it.
@@ -111,8 +112,7 @@ public PathSegment tracePrimary(PathSegment seg,
         // The volume debug image rides on the camera ray's own trace, before the guide probes below
         // overwrite the payload's hit distance.
         if (volumeDebugOn) {
-            writeVolumeDebug(pix, ro, rd, payload.hitT >= 0.0 ? payload.hitT : 10000.0,
-                    payload.hitT >= 0.0);
+            writeVolumeDebug(pix, ro, rd, payload.hitT >= 0.0 ? payload.hitT : 10000.0, seed);
         }
 
         if (payload.hitT < 0.0) {
@@ -180,7 +180,7 @@ public PathSegment tracePrimary(PathSegment seg,
                 // leaving the surface's value there would brighten dark surfaces and darken bright ones
                 // wherever either sits in front. Guarded so a frame with both off keeps the plain write.
                 if (CAUSTICA_VOLUME_PATH && (fogOn || edgeFadeOn)) {
-                    float airT = fogOn ? luminance(airTransmittance(ro, rd, payload.hitT)) : 1.0;
+                    float airT = fogOn ? luminance(itrpFogTransmittance(ro, rd, payload.hitT)) : 1.0;
                     // LOD hits skip the fade term exactly like the radiance path does (see PAYLOAD_LOD):
                     // the cell is the real far field, not a dissolve-in-progress.
                     float coverage = edgeFadeOn && (payload.flags & PAYLOAD_LOD) == 0u
@@ -219,39 +219,32 @@ public PathSegment tracePrimary(PathSegment seg,
         // probe would otherwise cost.
         if (!guidesOnly) {
             // Both air terms are radiance common to the two Fresnel branches, so they are summed into
-            // one prefix write. The transmittance only comes from the fog: the shafts are airlight and
-            // deliberately attenuate nothing.
+            // one prefix write. The transmittance only comes from the fog: the render edge's fade
+            // deliberately attenuates nothing (it is a blend toward the sky).
             float3 prefixRadiance = float3(0.0, 0.0, 0.0);
             bool hasPrefix = false;
             if (!any(medium.current.extinction > 0.0)) {
-                if (CAUSTICA_VOLUME_PATH && fogOn) {
-                    // The in-scatter call owns the segment's sigma (the indoor sky-exposure ladder may
-                    // thin it), and its out fogT is that same thinned transmittance — attenuate
-                    // throughput with it so the two agree instead of re-integrating at full density.
-                    float3 prefixFogT;
-                    prefixRadiance += fogSegmentInScatter(ro, rd, payload.hitT, pix, true, prefixFogT);
-                    throughput *= prefixFogT;
+                if (CAUSTICA_VOLUME_PATH && fogOn
+                        && worldPush.fogGate.y > 0.0 && worldPush.fogGate.x > 0.001) {
+                    // The air is a medium, so the fog's transmittance is the segment's throughput
+                    // through it: attenuate with exactly the quantity the in-scatter used.
+                    float3 prefixFogT = throughput;
+                    itrpTransportMedium(ro, rd, payload.hitT, prefixFogT, prefixRadiance, seed);
+                    itrpFogLayer(ro, rd, payload.hitT, prefixFogT, prefixRadiance, seed);
+                    throughput = prefixFogT;
                     hasPrefix = true;
                 }
-                // The camera-to-interface stretch is consumed here for the Fresnel continuations, and
-                // Pass B never re-traces it: the deck's scattered radiance and its Beer-Lambert
-                // extinction have to ride the same prefix write as the fog. A hit before the layer
-                // leaves cloudT at 1, so no prefix is opened for a cloud that is not in the way.
-                if (CAUSTICA_VOLUME_PATH && cloudOutScatterOn) {
-                    float prefixCloudT;
-                    float3 prefixCloudL = cloudSegmentOutScatter(worldPush, ro, rd,
-                            skyState(worldPush), payload.hitT, prefixCloudT);
-                    if (prefixCloudT < 1.0) {
-                        prefixRadiance += prefixCloudL;
-                        throughput *= prefixCloudT;
+                // The rain's own stretch of the same segment, in front of the air fog's own blend.
+                // Gated on the flag rather than on the fog: it is a separate medium that is up
+                // whenever the weather is raining, and its transmittance has to reach the branch
+                // throughputs just as the fog's does.
+                if (CAUSTICA_VOLUME_PATH && (worldPush.flags & WORLD_FLAG_RAIN_FOG) != 0u) {
+                    float rainCoverage = rainFogCoverage(payload.hitT);
+                    if (rainCoverage > 0.0) {
+                        prefixRadiance += throughput * rainCoverage * rainFogRadiance(rd);
+                        throughput *= 1.0 - rainCoverage;
                         hasPrefix = true;
                     }
-                }
-                if (CAUSTICA_VOLUME_PATH && shaftOn) {
-                    float shaftShare;
-                    prefixRadiance += shaftInScatter(ro, rd, payload.hitT, pix,
-                            worldPush.shaft.x, worldPush.shaft.y, false, shaftShare);
-                    hasPrefix = true;
                 }
             }
             if (hasPrefix) {
@@ -260,27 +253,15 @@ public PathSegment tracePrimary(PathSegment seg,
                 prefixInImage = true;
             }
             // The water column over the camera-to-interface stretch (the camera started submerged): the
-            // body's own in-scatter and its shaft layer are two terms of the SAME medium, so they add
-            // into one prefix write. The radiance is common to both Fresnel continuations and can ride
-            // neither record, which is why it goes into outImage and is flagged; the fog branch above
-            // never co-fires with this one, because the fog stands down while any extinction is present.
-            if (CAUSTICA_VOLUME_PATH && medium.current.water) {
-                bool waterPrefix = false;
-                if (waterFogOn) {
-                    prefixRadiance += waterSegmentInScatter(ro, rd, payload.hitT, pix, medium.current);
-                    waterPrefix = true;
-                }
-                if (shaftOn) {
-                    float shaftShare;
-                    prefixRadiance += shaftInScatter(ro, rd, payload.hitT, pix, worldPush.waterShaft.x,
-                            medium.current.phaseG, true, shaftShare);
-                    waterPrefix = true;
-                }
-                if (waterPrefix) {
-                    outImage[pix] = float4(clamp(prefixRadiance * worldPush.preExposure,
-                            float3(0.0, 0.0, 0.0), float3(HALF_MAX, HALF_MAX, HALF_MAX)), 1.0);
-                    prefixInImage = true;
-                }
+            // body's own in-scatter rides the same prefix write. The radiance is common to both Fresnel
+            // continuations and can ride neither record, which is why it goes into outImage and is
+            // flagged; the fog branch above never co-fires with this one, because the fog stands down
+            // while any extinction is present.
+            if (CAUSTICA_VOLUME_PATH && medium.current.water && waterFogOn) {
+                prefixRadiance += waterSegmentInScatter(ro, rd, payload.hitT, pix, medium.current);
+                outImage[pix] = float4(clamp(prefixRadiance * worldPush.preExposure,
+                        float3(0.0, 0.0, 0.0), float3(HALF_MAX, HALF_MAX, HALF_MAX)), 1.0);
+                prefixInImage = true;
             }
         }
         rayConeWidth = max(rayConeWidth + rayConeSpread * max(payload.hitT, 0.0),
@@ -294,20 +275,17 @@ public PathSegment tracePrimary(PathSegment seg,
         float3 geometricNormal = n;
         float3 previousNormal = n;
         if (waveNormal) {
-            float3 waterPos = float3(hitPos.xz + worldPush.waterAnchor.xy, hitPos.y);
-            float waterFootprint = rayConeWidth / max(abs(dot(-rd, geometricNormal)), 0.2);
+            float waterFootprint = waterProjectedFootprint(rayConeWidth, rd, geometricNormal);
             if (bounce == 0 && abs(geometricNormal.y) >= 0.5) {
                 float2 currentGrad;
                 float2 previousGrad;
-                waterWaveGradTemporal(waterPos.xz, waterPos.y, worldPush.waterParams.w,
-                                      worldPush.waterAnchor.z, waterFootprint, currentGrad, previousGrad);
+                waterWaveGradTemporal(hitPos.xz, hitPos.y, waterFootprint, currentGrad, previousGrad);
                 float orientation = geometricNormal.y >= 0.0 ? 1.0 : -1.0;
                 n = orientation * normalize(float3(-currentGrad.x, 1.0, -currentGrad.y));
                 previousNormal = orientation
                         * normalize(float3(-previousGrad.x, 1.0, -previousGrad.y));
             } else {
-                n = applyWaterWaves(geometricNormal, waterPos, rd,
-                                    worldPush.waterParams.w, waterFootprint);
+                n = applyWaterWaves(geometricNormal, hitPos, rd, waterFootprint);
             }
         }
 
@@ -440,8 +418,7 @@ public PathSegment tracePrimary(PathSegment seg,
     }
 }
 
-[shader("raygeneration")]
-void main() {
+void tracePrimaryPixel() {
     worldPush = ConstPtr<WorldPush>(pc.worldPushAddr)[0];
     uint2 dispatchIndex = DispatchRaysIndex().xy;
     uint2 dimensions = DispatchRaysDimensions().xy;
@@ -514,9 +491,8 @@ void main() {
     // indirect pass uses; deriving it costs two LUT fetches, so it happens only on frames that will
     // actually read it (a volume-debug frame, fog frames, or a submerged camera with water scattering on).
     bool fogOn = (worldPush.flags & WORLD_FLAG_FOG) != 0u;
-    bool shaftOn = (worldPush.flags & WORLD_FLAG_SHAFTS) != 0u;
     bool cameraWaterScatter = (worldPush.flags & 1u) != 0u && worldPush.water1.x > 0.0;
-    if (fogOn || shaftOn || volumeDebugOn || cameraWaterScatter) {
+    if (fogOn || volumeDebugOn || cameraWaterScatter) {
         celestialLight = dominantCelestialLight(skyState(worldPush), transmittanceLut);
         celestialLight.illuminance = bt709ToAcesCg(celestialLight.illuminance);
     }
@@ -557,3 +533,12 @@ void main() {
 
     writeGuides(pix, pinholeDir, size, rayConeSpread);
 }
+
+// The fused build (monolithic.rgen.slang) includes this file and supplies one raygen that runs this
+// pixel and then the path loop, so this dispatch's entry point exists only in the two-pass build.
+#ifndef CAUSTICA_MONOLITHIC_TRACE
+[shader("raygeneration")]
+void main() {
+    tracePrimaryPixel();
+}
+#endif

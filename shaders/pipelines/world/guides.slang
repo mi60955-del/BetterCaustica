@@ -21,7 +21,6 @@ public static float3 gv_albedo = float3(0.0, 0.0, 0.0);
 // reconstruct that a smooth medium is material — it keeps the medium's own estimator grain as if it were
 // texture detail, and it reprojects that grain with the wrong motion. `writeGuides` blends the whole tuple
 // toward the medium by this factor instead.
-public static float gv_fogOpacity = 0.0;
 // The diffuse-albedo guide's alpha lane is not consumed by DLSS-RR. Preserve whether the visible
 // guide endpoint emits so downstream exposure metering can cap large lava/glowstone populations
 // without another material-ID image.
@@ -36,7 +35,8 @@ public static float gv_dbgIor = 0.0;
 public static float gv_dbgMaterial = 0.0;
 #endif
 // World-space displacement of the motion-guide surface since the previous frame (0 for static
-// terrain/sky, an entity's per-vertex/object motion for a dynamic hit).
+// terrain/sky, a wind-displaced plant's own bend, or an entity's per-vertex/object motion for a
+// dynamic hit).
 public static float3 gv_motionObjDisp = float3(0.0, 0.0, 0.0);
 // Transmission replaces the ordinary guide tuple with the visible destination, so RR's specular inputs
 // (specular albedo + reflection MV) need the foreground glass/water interface kept separately. This is
@@ -173,8 +173,9 @@ public float2 resolveSpecularGuides(SpecSurface surface, float3 primaryDir,
     if (payload.hitT > 0.0) {
         reflectedHit = surfacePos + specDir * payload.hitT;
         uint reflectedMaterial = payloadMaterial();
-        // Closest-hit writes motionPrev for every material. Terrain/water are zero; dynamic opaque and
-        // dielectric entities carry their per-vertex/object displacement.
+        // Closest-hit writes motionPrev for every material. Static terrain and water are zero; cutout
+        // plants carry the bend the wind gave them this frame, dynamic opaque and dielectric entities
+        // their per-vertex/object displacement.
         reflectedMotionPrev = payload.motionPrev;
         if (surface.roughness <= MIRROR_ALPHA_MAX
                 && (reflectedMaterial == MATERIAL_OPAQUE
@@ -281,11 +282,9 @@ public void resolveTransmissionGuide(float3 surfacePos, float3 transmittedDir,
         float3 geometricNormal = normalize(payloadNormal());
         float3 interfaceNormal = geometricNormal;
         if (isWater && (worldPush.flags & 16u) != 0u) {
-            float waterFootprint = rayConeWidth
-                    / max(abs(dot(-direction, geometricNormal)), 0.2);
-            interfaceNormal = applyWaterWaves(geometricNormal,
-                    float3(interfacePos.xz + worldPush.waterAnchor.xy, interfacePos.y),
-                    direction, worldPush.waterParams.w, waterFootprint);
+            float waterFootprint = waterProjectedFootprint(rayConeWidth, direction, geometricNormal);
+            interfaceNormal = applyWaterWaves(geometricNormal, interfacePos, direction,
+                                             waterFootprint);
         }
 
         float transmission = clamp(payloadTransmission(), 0.0, 1.0);
@@ -379,20 +378,16 @@ public void writeGuides(int2 pix, float3 primaryDir, float2 size, float primaryC
             ? (prevClip.xy / prevClip.w - curClip.xy / curClip.w) * 0.5 * size
             : float2(0.0, 0.0);
 
-    // The medium owns this pixel to the extent the camera ray crosses it. Every guide RR uses to
-    // classify the signal moves with that fraction: a camera-facing normal and full roughness (a
-    // volume has no lobe), the fog's own albedo (the term RR demodulates against), and a specular
-    // channel that fades out with the fog — including its motion, which is the MIRROR image's motion
-    // and describes nothing about a volume sitting in front of the mirror. Leaving those guides on the
-    // surface is what made the reconstruct treat the fog's dither as material detail and reproject it
-    // along the reflection.
-    float op = clamp(gv_fogOpacity, 0.0, 1.0);
+    // The guides describe the surface the primary ray landed on. A medium sitting in front of it is
+    // not demodulated separately: the fog's in-scatter is left in the radiance signal, where DLSS-RR
+    // denoises it like any other low-frequency light, and the surface's own albedo/normal stay the
+    // classification. (The empty middle ground — a per-pixel fog-opacity blend — was never driven by
+    // any producer, so it only cost the reader a question.)
     float3 endNormal = length(gv_normal) > 0.5 ? normalize(gv_normal) : -primaryDir;
-    float3 blendedNormal = lerp(endNormal, -primaryDir, op);
-    float3 guideNormal = length(blendedNormal) > 1.0e-4 ? normalize(blendedNormal) : -primaryDir;
-    float guideRough = lerp(gv_rough, 1.0, op);
-    float3 guideAlbedo = lerp(gv_albedo, max(worldPush.fogColor.rgb, float3(0.0)), op);
-    float specWeight = 1.0 - op;
+    float3 guideNormal = length(endNormal) > 1.0e-4 ? normalize(endNormal) : -primaryDir;
+    float guideRough = gv_rough;
+    float3 guideAlbedo = gv_albedo;
+    float specWeight = 1.0;
 
     // Guide buffers: first-hit or coherently replaced attributes consumed by the denoiser/DLSS-RR.
     // Depth deliberately stays the endpoint's: DLSS-RR is not its only reader — frame generation

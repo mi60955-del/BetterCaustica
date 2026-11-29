@@ -17,6 +17,7 @@
 import world_common;
 import sky;
 import volume;
+import itrp_volume;
 import bindings;
 
 // Vanilla celestials atlas (sun + moon-phase sprites), bound by RtComposite. Sampled with an explicit LOD
@@ -271,12 +272,12 @@ void main(inout Payload payload) {
         }
     } else {
         // The dome. Below-horizon rays that escaped the loaded world sample the LUT's space-black
-        // floor; while any air fog is actually rendering (flag up AND non-zero density in either the
-        // height profile or the border's haze — the md5 baseline keeps a fog-off frame's raw dome),
-        // mirror those rays to their horizon elevation instead: real air seen downward is haze, not
-        // space, and thin fog no longer lets the void band through the horizon.
+        // floor; while any air fog is actually rendering (flag up AND a non-zero base density or a
+        // fog band — the md5 baseline keeps a fog-off frame's raw dome), mirror those rays to their
+        // horizon elevation instead: real air seen downward is haze, not space, and thin fog no
+        // longer lets the void band through the horizon.
         bool fogVoidFill = (worldPush.flags & WORLD_FLAG_FOG) != 0u
-                && (worldPush.fog0.x > 0.0 || worldPush.boundaryFog.x > 0.0);
+                && (worldPush.fogGate.y > 0.0 || worldPush.fogLayer0.w > 0.0);
         float3 domeDir = fogVoidFill && dir.y < 0.0 ? float3(dir.x, -dir.y, dir.z) : dir;
         color = skyDome(skyViewLut, domeDir, state);
         // Airglow plus integrated unresolved starlight: the real floor of a moonless night sky (~1e-3 cd/m²),
@@ -367,28 +368,30 @@ void main(inout Payload payload) {
         }
 
 #ifndef CAUSTICA_NO_VISIBLE_CLOUD_PATH
-        // The visible cloud layer: the planar sheet crosses the layer once, the volumetric slab walks
-        // through it. Only the primary ray pays for a walk; a continuation ray — reflection,
-        // refraction or indirect bounce — reads the deck's mean extinction instead. End-sky dimensions
-        // keep their dome untouched. A no-cloud raygen selects the no-cloud miss record, so this entire
-        // block is absent from that dispatch rather than merely falling through a runtime flag.
-        if (!endSky) {
-            float cloudT;
-            float3 cloudL;
-            if ((worldPush.flags & WORLD_FLAG_CLOUD_VOLUMETRIC) != 0u) {
-                if (showCelestial) {
-                    cloudL = volumetricCloudInScatter(worldPush, WorldRayOrigin(), dir, state,
-                            float2(DispatchRaysIndex().xy), cloudT);
-                } else {
-                    cloudL = float3(0.0, 0.0, 0.0);
-                    cloudT = volumetricCloudTransmittanceFast(worldPush, WorldRayOrigin(), dir);
-                }
-            } else {
-                cloudL = planarCloudSkyInScatter(worldPush, WorldRayOrigin(), dir, state, cloudT);
-            }
-            if (cloudT < 1.0) {
-                color = cloudL + cloudT * color;
-            }
+        // The visible cloud layer: the marched deck composites over everything above — atmosphere,
+        // stars and the sun/moon discs — so a thick cloud occludes the disc by exactly its own alpha
+        // instead of the disc showing through. End-sky dimensions keep their dome untouched.
+        uint cloudMode = (worldPush.flags >> WORLD_CLOUD_MODE_SHIFT) & WORLD_CLOUD_MODE_MASK;
+        if (!endSky && cloudMode != 0u) {
+            CelestialLight light = dominantCelestialLight(state, transmittanceLut);
+            float rain = saturate(worldPush.cloudWorld.w * worldPush.cloudParams.y);
+            float3 sunDir = state.sunDir;
+            float scale = itrpCloudUnitScale(state, sunDir, rain);
+            float3 ambient = itrpReferenceSky(float3(0.0, 1.0, 0.0), sunDir, rain);
+            float3 camera = itrpAirSpace(worldPush, WorldRayOrigin());
+            // The detailed march (full light march, fine erosion) is drawn on the rays that can also
+            // see a celestial disc: the camera ray and specular bounces. A diffuse continuation is
+            // about to be averaged by the reconstruct anyway, and it is the bulk of the misses.
+            bool cameraRay = (payload.flags & PAYLOAD_SHOW_CELESTIAL) != 0u;
+            // The deck is lit in reference units and mapped to scene radiance by the unit bridge.
+            VolumeParams vp = itrpVolumeParams(worldPush);
+            float nightAmplitude = sunDir.y < 0.0 ? 0.002 : 1.0;
+            float3 beam = itrpCloudBeam(light.dir, 1.0, nightAmplitude);
+            float3 cloudRadiance;
+            float cloudTransmittance;
+            float rawTransmittance;
+            color = itrpVolumeClouds(color, dir, light.dir, sunDir, beam, ambient, camera, cameraRay,
+                    vp, scale, cloudRadiance, cloudTransmittance, rawTransmittance);
         }
 #endif
     }

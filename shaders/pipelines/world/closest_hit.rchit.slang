@@ -764,6 +764,35 @@ float2 glintPatternUV(float2 uv, float scale, float2 scroll) {
     return rotated * scale + scroll;
 }
 
+// Plant wind motion. A section's cutout geometry is traced from its own acceleration structure, rebuilt
+// every frame over the next slot of a vertex ring, so this frame's slot holds the triangle the ray hit and
+// the previous frame's slot still holds where its three corners were. Interpolating both with the same
+// barycentrics and subtracting gives the hit point's own world displacement — the motion guide that keeps
+// DLSS-RR from leaving last frame's leaves where they were, which is what turns one swaying quad into two.
+//
+// Terrain instances are translation-only, so an object-space delta is already the world-space one. Solid,
+// translucent and water buckets never move, and a section whose plants are not swaying (or did not last
+// frame) has both slots at 0: both cases answer zero and read no vertex at all.
+float3 foliageMotionPrev(Section sec, float3 bary, float3 p0, float3 p1, float3 p2) {
+    if (GeometryIndex() != BUCKET_CUTOUT || sec.foliageSlot == sec.foliagePrevSlot) {
+        return float3(0.0, 0.0, 0.0);
+    }
+    uint64_t previousSlot = (uint64_t)sec.foliagePrevSlot;
+    ConstPtr<uint> tri = ConstPtr<uint>(sec.foliageIdx);
+    // Scalar reads: a storage-buffer float3 has a 16-byte array stride, while the ring packs three floats
+    // per vertex, so a float3 pointer would step past two thirds of the vertices.
+    ConstPtr<float> previous = ConstPtr<float>(sec.foliageVerts
+            + previousSlot * (uint64_t)sec.foliageStride);
+    uint base = 3u * PrimitiveIndex();
+    uint i0 = 3u * tri[base];
+    uint i1 = 3u * tri[base + 1u];
+    uint i2 = 3u * tri[base + 2u];
+    float3 then = bary.x * float3(previous[i0], previous[i0 + 1u], previous[i0 + 2u])
+            + bary.y * float3(previous[i1], previous[i1 + 1u], previous[i1 + 2u])
+            + bary.z * float3(previous[i2], previous[i2 + 1u], previous[i2 + 2u]);
+    return bary.x * p0 + bary.y * p1 + bary.z * p2 - then;
+}
+
 [shader("closesthit")]
 void main(inout Payload payload, in BuiltInTriangleIntersectionAttributes attr) {
     float2 attribs = attr.barycentrics;
@@ -971,48 +1000,6 @@ void main(inout Payload payload, in BuiltInTriangleIntersectionAttributes attr) 
     uint pid = PrimitiveIndex() + sec.triBase[GeometryIndex()];
     TerrainPrim pr = ConstPtr<TerrainPrim>(sec.primAddr)[pid];
 
-    // Distant Horizons LOD cells: flat-colour axis-aligned boxes stamped by RtDhLodScene's mesher.
-    // Branching on the sentinel BEFORE the material-table dereference is what lets LOD geometry live in
-    // the same section table / BLAS / SBT records as traced terrain — no extra table, instance bit or
-    // hit record. Shading mirrors the opaque/water paths it replaces, minus everything a texture brings:
-    // the albedo IS the DH column colour (already sRGB bytes), the normal is the box face, there is no
-    // parallax/normal/spec map, and the motion vector is zero because cells are world-static.
-    if (pr.materialId == MATERIAL_ID_LOD) {
-        float3 lodVdir = -WorldRayDirection();
-        float3 lodN = normalize(pr.normal.xyz);
-        bool lodEntering = dot(WorldRayDirection(), lodN) < 0.0;
-        if (dot(lodN, lodVdir) < 0.0) {
-            lodN = -lodN;
-        }
-        float3 lodTint709 = srgbToLinear(pr.tint.rgb);
-        payload.hitT = RayTCurrent();
-        payload.motionPrev = half3(0.0h, 0.0h, 0.0h); // static terrain: camera-only motion vector
-        if (pr.tint.w > 0.5) {
-            // LOD water: a thin dielectric sheet in the opaque bucket. tint.w == 1 keeps the same marker
-            // the traced-water path uses; Fresnel + sky/sun reflection with no medium below (the column
-            // under it IS the water, and at these distances the body's absorption is the fog's job).
-            packAlbedo(payload, bt709ToAcesCg(lodTint709));
-            packNormal(payload, lodN);
-            payload.f0 = half3(0.02h, 0.02h, 0.02h); // ((1.33-1)/(1.33+1))^2, a calm far-field sheet
-            payloadSetPacked(payload, MATERIAL_WATER, 0.02, 0.0, 0.0, 0.0, 1.33, 1.0,
-                    EMISSION_SOURCE_NONE);
-            payloadSetDielectric(payload, MATERIAL_WATER, lodEntering);
-            payload.flags |= PAYLOAD_DIELECTRIC_THIN | PAYLOAD_LOD;
-        } else {
-            // LOD terrain: pure diffuse matte. normal.w carries the DH column's block-light level 0..1,
-            // running the same heuristic-emission curve the traced path uses, so a distant village
-            // glows at night through the look package's existing luminance mapping.
-            float lodEmission = pr.normal.w;
-            packAlbedo(payload, bt709ToAcesCg(lodTint709));
-            packNormal(payload, lodN);
-            payload.f0 = half3(0.04h, 0.04h, 0.04h);
-            payloadSetPacked(payload, MATERIAL_OPAQUE, 1.0, 0.0, lodEmission, 0.0, 1.0, 0.0,
-                    lodEmission > 0.0 ? EMISSION_SOURCE_HEURISTIC : EMISSION_SOURCE_NONE);
-            payloadSetDielectric(payload, MATERIAL_OPAQUE, lodEntering);
-            payload.flags |= PAYLOAD_LOD;
-        }
-        return;
-    }
     MaterialHeader materialHeader = ConstPtr<MaterialHeader>(pc.materialTableAddr)[pr.materialId];
     float3 n = normalize(pr.normal.xyz);
     float3 tint = pr.tint.rgb;
@@ -1038,6 +1025,9 @@ void main(inout Payload payload, in BuiltInTriangleIntersectionAttributes attr) 
     float3 tp1 = HitTriangleVertexPosition(1);
     float3 tp2 = HitTriangleVertexPosition(2);
     float blockLod = rayConeTextureLod(rayCone, texSizePx(blockAlbedoAtlas), tp0, tp1, tp2, uv0, uv1, uv2);
+    // The only terrain surface that moves between frames is a wind-displaced plant, so this is zero for
+    // every hit but a cutout corner inside the sway radius.
+    float3 terrainMotion = foliageMotionPrev(sec, bary, tp0, tp1, tp2);
 
     // Orient the GEOMETRIC normal toward the viewer FIRST (double-sided geometry), so the normal-map TBN
     // is built in the correct hemisphere. Doing this before the map — rather than flipping the perturbed
@@ -1084,7 +1074,7 @@ void main(inout Payload payload, in BuiltInTriangleIntersectionAttributes attr) 
                 rayCone, WorldRayOrigin(), WorldRayDirection(), RayTCurrent(), n)));
         packNormal(payload, n);
         payload.hitT = RayTCurrent();
-        payload.motionPrev = half3(0.0h, 0.0h, 0.0h);
+        payload.motionPrev = half3(terrainMotion);
         // A glowing pane glows with its TEXTURE's colour, not with its transmission filter. The albedo
         // lane above is deliberately mixed toward white so a clear texel absorbs nothing — correct for
         // refraction, wrong as an emission tint, and it would leave the surface a paler hue than the
@@ -1119,7 +1109,7 @@ void main(inout Payload payload, in BuiltInTriangleIntersectionAttributes attr) 
     packAlbedo(payload, bt709ToAcesCg(
             materialHeader.model == MATERIAL_WATER ? tint709 : albedo709));
     payload.hitT = RayTCurrent();
-    payload.motionPrev = half3(0.0h, 0.0h, 0.0h); // static terrain: camera-only motion vector
+    payload.motionPrev = half3(terrainMotion); // static terrain is zero; wind-displaced plants are not
     uint material = materialHeader.model == MATERIAL_WATER ? MATERIAL_WATER : MATERIAL_OPAQUE;
 
     // normal.w packs the 0..1 block-light level plus a +2 offset flag for non-SOLID (cutout /

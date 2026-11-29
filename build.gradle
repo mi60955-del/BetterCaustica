@@ -84,11 +84,11 @@ dependencies {
 	// player has neither installed.
 	compileOnly "net.caffeinemc:sodium-fabric:0.9.1+mc26.2"
 	compileOnly "com.terraformersmc:modmenu:20.0.1"
-	// Distant Horizons: compile-only, and unlike the two above the bridge class cannot even link
-	// without DH — its fields name DH API types, so the JVM rejects DhBridge during verification with
-	// a NoClassDefFoundError before any isModLoaded guard inside it could run. Callers gate on
-	// DhPresence.present() and never name DhBridge when it is false, so the shipped jar works without
-	// DH installed.
+	// Distant Horizons: compile-only, and referenced purely by name — the bridge drives DH's render
+	// pass, reads its quads and samples its atlas through cached reflection, so no DH type appears in
+	// any descriptor and the mod loads normally without DH installed. The jar is here to pin the
+	// version the reflected field and method names were checked against (3.2.0 / 3.3.3 are accepted at
+	// runtime; anything else disables the LOD field instead of failing the frame).
 	compileOnly files("third_party/distant-horizons/DistantHorizons-3.3.3-26.2-fabric-neoforge.jar")
 
 	// Sodium rejects an incomplete option by crashing the client while it registers configs, so the test
@@ -130,6 +130,10 @@ abstract class CompileShaders extends DefaultTask {
 	// flags, differing only in the defines — otherwise a "shader is too big" experiment measures the
 	// toolchain as much as the shader.
 	@Input abstract Property<String> getShaderDefines()
+	// Include directory of the vendored RTXDI shader library, or empty when it is not present. The
+	// library is NVIDIA-proprietary and cannot be committed, so a checkout without it must still build:
+	// the only raygen that includes it is then skipped and the renderer simply has no RTXDI pass.
+	@Optional @Input abstract Property<String> getRtxdiInclude()
 
 	@Inject abstract ExecOperations getExecOps()
 
@@ -144,7 +148,7 @@ abstract class CompileShaders extends DefaultTask {
 		def outDirFile = outDir.get().asFile
 		// Slang stages are named <name>.<stage>.slang (any_hit.rahit.slang -> any_hit.rahit.spv); module files
 		// like world_common.slang match no stage glob and are picked up only via `import`.
-		def stageIncludes = ["rgen", "rchit", "rahit", "rmiss", "rcall", "comp", "vert", "frag"]
+		def stageIncludes = ["rgen", "rchit", "rahit", "rint", "rmiss", "rcall", "comp", "vert", "frag"]
 				.collect { stage -> "**/*.${stage}.slang" }
 		def validate = { File spv ->
 			execOps.exec {
@@ -153,6 +157,12 @@ abstract class CompileShaders extends DefaultTask {
 		}
 		def includeDirs = srcDir.get().asFileTree.matching { include "**/*.slang" }.files
 				.collect { it.parentFile }.unique().sort { it.absolutePath }
+		def rtxdiIncludePath = rtxdiInclude.getOrNull()
+		def rtxdiIncludeDir = rtxdiIncludePath ? new File(rtxdiIncludePath) : null
+		def hasRtxdi = rtxdiIncludeDir != null && rtxdiIncludeDir.isDirectory()
+		if (hasRtxdi) {
+			includeDirs = includeDirs + [rtxdiIncludeDir]
+		}
 		def defines = (shaderDefines.getOrElse("") ?: "")
 				.split(",").collect { it.trim() }.findAll { !it.isEmpty() }
 				.collectMany { ["-D", it] }
@@ -186,6 +196,9 @@ abstract class CompileShaders extends DefaultTask {
 		def shaderFiles = srcDir.get().asFileTree.matching {
 			include stageIncludes
 		}.files.sort { it.absolutePath }
+		if (!hasRtxdi) {
+			shaderFiles = shaderFiles.findAll { !it.name.startsWith("rtxdi.") }
+		}
 		def duplicateOutputs = shaderFiles
 				.groupBy { "${outBase(srcDir.get().asFile, it)}.spv" }
 				.findAll { entry -> entry.value.size() > 1 }
@@ -205,6 +218,10 @@ abstract class CompileShaders extends DefaultTask {
 			def spv = new File(scratchDir, "${base}.spv")
 			def worldIndirectRaygen = base == "pipelines/world/indirect.rgen"
 			def worldPrimaryRaygen = base == "pipelines/world/primary.rgen"
+			// The fused trace shares the same two tier defines: ordinary frames carry the full volume
+			// path, all-volume-off frames carry the lean twin so the A/B against the two-pass lean
+			// records compares the pass structure, not a different set of compiled-in features.
+			def worldMonolithicRaygen = base == "pipelines/world/monolithic.rgen"
 			def worldSkyMiss = base == "pipelines/world/sky.rmiss"
 			if (worldIndirectRaygen) {
 				// Ordinary and SER variants of each compile-time tier. The no-cloud records keep
@@ -264,10 +281,25 @@ abstract class CompileShaders extends DefaultTask {
 						noCloudDefines + noMarchDefines)
 				compileOneSlang(src, new File(scratchDir, "pipelines/world/primary_shadow_only_no_march.rgen.spv"),
 						shadowOnlyDefines + noMarchDefines)
+			} else if (worldMonolithicRaygen) {
+				compileOneSlang(src, spv, [])
+				compileOneSlang(src, new File(scratchDir, "pipelines/world/monolithic_lean.rgen.spv"),
+						leanDefines)
+				// Same two inert-feature tiers the two-pass pair is dispatched from while Radiance Cache
+				// and Ris Candidates are off, so the fused A/B compares pass structure, not registers the
+				// other side has already compiled out.
+				compileOneSlang(src, new File(scratchDir, "pipelines/world/monolithic_lean_noprobe.rgen.spv"),
+						leanNoProbeDefines)
+				compileOneSlang(src, new File(scratchDir, "pipelines/world/monolithic_lean_fast.rgen.spv"),
+						leanFastDefines)
 			} else if (worldSkyMiss) {
 				compileOneSlang(src, spv, [])
 				compileOneSlang(src, new File(scratchDir, "pipelines/world/sky_no_cloud.rmiss.spv"),
 						noCloudDefines)
+			} else if (base == "pipelines/world/rtxdi.rgen" || base == "pipelines/world/rtxdi_spatial.rgen") {
+				// The RTXDI library's own headers rely on implicit uint-to-bool conversions, which this
+				// project escalates to errors; the warning stays enabled for every other shader.
+				compileOneSlang(src, spv, ["-warnings-disable", "30081"])
 			} else {
 				compileOneSlang(src, spv, [])
 			}
@@ -286,6 +318,14 @@ abstract class CompileShaders extends DefaultTask {
 	}
 }
 
+// The RTXDI shader library is NVIDIA-proprietary and is not committed (see third_party/), so it is
+// located by presence rather than by path: whatever checkout has a vendored RTXDI-Library-* gets the
+// RTXDI raygen compiled, and one without it builds the same renderer minus that pass.
+def vendoredRtxdiInclude = ((file("third_party").listFiles() ?: new File[0]) as List<File>)
+		.findAll { it.isDirectory() && it.name.startsWith("RTXDI-Library") }
+		.collect { new File(it, "Include") }
+		.find { it.isDirectory() }
+
 def compileShaders = tasks.register("compileShaders", CompileShaders) {
 	group = "build"
 	description = "Compiles shaders/** shader sources to SPIR-V and validates them."
@@ -294,6 +334,7 @@ def compileShaders = tasks.register("compileShaders", CompileShaders) {
 	spirvVal = resolveVulkanTool("spirv-val")
 	slangc = resolveVulkanTool("slangc")
 	shaderDefines = (findProperty("shaderDefines") ?: "").toString()
+	rtxdiInclude = vendoredRtxdiInclude != null ? vendoredRtxdiInclude.absolutePath : ""
 }
 
 def generateShaderRecords = tasks.register("generateShaderRecords", GenerateShaderRecords) {

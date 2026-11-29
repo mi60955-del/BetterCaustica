@@ -19,13 +19,37 @@ import java.util.concurrent.ConcurrentLinkedQueue;
  * registry, and published static-instance list here while {@link RtTerrain} retains publication order.
  */
 final class RtSectionTable {
-    private static final int SECTION_ENTRY_BYTES = 32;
+    /**
+     * Section record: {u64 primAddr, u64 uvAddr, u32 triBase[4], u64 foliageVerts, u64 foliageIdx,
+     * u32 foliageStride, u32 foliageSlot, u32 foliagePrevSlot, u32 reserved}. The last four lanes are the
+     * wind: the cutout vertex ring and the two slots a hit shader reads a plant's previous-frame position
+     * from.
+     */
+    private static final int SECTION_ENTRY_BYTES = 64;
     RtBuffer buffer;
     int capacity;
     int nextSlot;
     final LongArrayList freeSlots = new LongArrayList();
     final ArrayList<SectionGeom> slots = new ArrayList<>();
     final ArrayList<RtAccel.Instance> instanceList = new ArrayList<>();
+    /** One extra instance per section whose cutout geometry lives in its own (movable) BLAS. */
+    final ArrayList<RtAccel.Instance> foliageInstances = new ArrayList<>();
+    /**
+     * The two instance lists as one list, without copying them: the TLAS build and the entity path read
+     * this every frame, and both lists change only when sections stream in or out.
+     */
+    final List<RtAccel.Instance> liveInstances = new java.util.AbstractList<>() {
+        @Override
+        public RtAccel.Instance get(int index) {
+            int base = instanceList.size();
+            return index < base ? instanceList.get(index) : foliageInstances.get(index - base);
+        }
+
+        @Override
+        public int size() {
+            return instanceList.size() + foliageInstances.size();
+        }
+    };
     private final ConcurrentLinkedQueue<Generation> recycledGenerations = new ConcurrentLinkedQueue<>();
     List<RtAccel.Instance> instances;
     private long dirtyStart = Long.MAX_VALUE;
@@ -82,7 +106,7 @@ final class RtSectionTable {
             capacity = generation.capacity;
         }
         if (instances == null) {
-            instances = instanceList;
+            instances = liveInstances;
         }
     }
 
@@ -158,11 +182,37 @@ final class RtSectionTable {
             }
             geom.instanceIndex = -1;
         }
+        // Before the slot is released: the swap-remove resolves the moved instance back through it.
+        dropFoliageInstance(geom);
         if (geom.slot >= 0) {
             slots.set(geom.slot, null);
             freeSlots.add(geom.slot);
             geom.slot = -1;
         }
+    }
+
+    /**
+     * Remove a section's cutout instance. The list is kept dense by moving the last entry into the hole,
+     * so the owner of the moved entry has to learn its new index.
+     */
+    void dropFoliageInstance(SectionGeom geom) {
+        int removeIndex = geom.foliageInstanceIndex;
+        if (removeIndex < 0) {
+            return;
+        }
+        int lastIndex = foliageInstances.size() - 1;
+        if (removeIndex <= lastIndex) {
+            if (removeIndex != lastIndex) {
+                RtAccel.Instance moved = foliageInstances.get(lastIndex);
+                SectionGeom movedGeom = slots.get(moved.customIndex());
+                if (movedGeom != null) {
+                    movedGeom.foliageInstanceIndex = removeIndex;
+                }
+                foliageInstances.set(removeIndex, moved);
+            }
+            foliageInstances.remove(lastIndex);
+        }
+        geom.foliageInstanceIndex = -1;
     }
 
     void write(SectionGeom geom) {
@@ -174,7 +224,29 @@ final class RtSectionTable {
         MemoryUtil.memPutInt(base + 20, geom.triBase[1]);
         MemoryUtil.memPutInt(base + 24, geom.triBase[2]);
         MemoryUtil.memPutInt(base + 28, geom.triBase[3]);
+        RtSectionBuilder.FoliageBlas foliage = geom.foliage;
+        MemoryUtil.memPutLong(base + 32, foliage != null ? foliage.positions().deviceAddress : 0L);
+        MemoryUtil.memPutLong(base + 40, foliage != null ? foliage.indices().deviceAddress : 0L);
+        MemoryUtil.memPutInt(base + 48, foliage != null ? (int) foliage.slotBytes() : 0);
+        MemoryUtil.memPutInt(base + 52, geom.swaySlot);
+        MemoryUtil.memPutInt(base + 56, geom.swayPrevSlot);
+        MemoryUtil.memPutInt(base + 60, 0);
         markDirty(offset, SECTION_ENTRY_BYTES);
+    }
+
+    /**
+     * Repoint a section's wind lanes at the ring slots its plants were written into this frame and last
+     * frame. Called per frame for every section the wind moves, so it touches only those two lanes.
+     */
+    void writeSway(SectionGeom geom) {
+        if (buffer == null || geom.slot < 0) {
+            return;
+        }
+        long offset = (long) geom.slot * SECTION_ENTRY_BYTES + 52L;
+        long base = buffer.mapped + offset;
+        MemoryUtil.memPutInt(base, geom.swaySlot);
+        MemoryUtil.memPutInt(base + 4, geom.swayPrevSlot);
+        markDirty(offset, 8L);
     }
 
     /** Publish every copy/patch made to the writable generation with one VMA flush. */
@@ -198,6 +270,24 @@ final class RtSectionTable {
         return new RtAccel.Instance(xform, geom.blas.deviceAddress, geom.slot);
     }
 
+    /** The same transform as {@link #instanceFor}, over the section's cutout acceleration structure. */
+    RtAccel.Instance foliageInstanceFor(SectionGeom geom, int rbx, int rby, int rbz) {
+        float[] xform = {1, 0, 0, geom.sx - rbx, 0, 1, 0, geom.sy - rby,
+                0, 0, 1, geom.sz - rbz};
+        return new RtAccel.Instance(xform, geom.foliageAddress, geom.slot);
+    }
+
+    /** Point a section's foliage instance at the acceleration structure that currently holds its plants. */
+    void setFoliageAddress(SectionGeom geom, long address) {
+        geom.foliageAddress = address;
+        int index = geom.foliageInstanceIndex;
+        if (index >= 0 && index < foliageInstances.size()) {
+            RtAccel.Instance current = foliageInstances.get(index);
+            foliageInstances.set(index, new RtAccel.Instance(current.transform3x4(), address,
+                    current.customIndex(), current.mask(), current.sbtRecordOffset()));
+        }
+    }
+
     /** GPU residency for one section: shader attributes + compacted BLAS + world section origin. */
     static final class SectionGeom {
         final long key;
@@ -210,15 +300,45 @@ final class RtSectionTable {
         final int sz;
         /** Packed section-local RIS light records (possibly empty); flattened at publish. */
         final float[] lights;
+        /** The section's cutout geometry, in its own acceleration structure; null when it has none. */
+        final RtSectionBuilder.FoliageBlas foliage;
         int slot = -1;
         int instanceIndex = -1;
+        int foliageInstanceIndex = -1;
+        /** The acceleration structure the foliage instance currently references. */
+        long foliageAddress;
+        /**
+         * Ring slot holding this frame's cutout vertices; 0 is the geometry as meshed, so 0 means the
+         * section's plants are not bent this frame.
+         */
+        int swaySlot;
+        /**
+         * Ring slot holding the cutout vertices the previous frame traced; 0 means it was static then.
+         * A hit interpolates this slot to learn how far its corner moved.
+         */
+        int swayPrevSlot;
+        /** True while this section's foliage is rebuilt every frame for the wind. */
+        boolean swayActive;
+        /**
+         * Frames this section has stood outside the sway radius with slot structures still allocated.
+         * Drives their release with hysteresis, so lingering at the radius edge does not reallocate.
+         */
+        int swayIdleFrames;
 
         SectionGeom(long key, RtBuffer uvs, RtBuffer material,
                     RtAccel blas, int[] triBase, int sx, int sy, int sz, float[] lights) {
+            this(key, uvs, material, blas, null, triBase, sx, sy, sz, lights);
+        }
+
+        SectionGeom(long key, RtBuffer uvs, RtBuffer material, RtAccel blas,
+                    RtSectionBuilder.FoliageBlas foliage, int[] triBase, int sx, int sy, int sz,
+                    float[] lights) {
             this.key = key;
             this.uvs = uvs;
             this.material = material;
             this.blas = blas;
+            this.foliage = foliage;
+            this.foliageAddress = foliage != null ? foliage.blas().accel.deviceAddress : 0L;
             this.triBase = triBase;
             this.sx = sx;
             this.sy = sy;
@@ -230,6 +350,9 @@ final class RtSectionTable {
             blas.destroy();
             material.destroy();
             uvs.destroy();
+            if (foliage != null) {
+                foliage.destroy();
+            }
         }
     }
 }

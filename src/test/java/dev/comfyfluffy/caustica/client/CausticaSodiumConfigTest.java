@@ -239,11 +239,11 @@ class CausticaSodiumConfigTest {
                 int count = (int) options.stream().filter(o -> o.group().equals(group)).count();
                 rows += (count + 1) / 2;
             }
-            // A ceiling, not a target: 24 rows is about two screens of scroll, and past that a page
-            // stops being a place and becomes a list. Two pages run this long: the Volumetrics page,
-            // which holds four independent media, and the Sky page, where the cloud stack alone
-            // (its switches and dials across the clouds and cloud-detail groups) fills ten rows.
-            if (rows > 24) {
+            // A ceiling, not a target: about two screens of scroll, and past that a page stops being a
+            // place and becomes a list. The Sky page is the longest because it now carries two cloud
+            // implementations — the planar deck's look dials and the marched deck's own option set —
+            // and the Volumetrics page carries the fog's two layers.
+            if (rows > 28) {
                 problems.add(page + " needs " + rows + " rows");
             }
             for (int i = 0; i < options.size(); i++) {

@@ -43,9 +43,11 @@ import net.minecraft.client.model.geom.builders.UVPair;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.SectionPos;
+import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.FluidTags;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.RenderShape;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.material.FluidState;
@@ -57,6 +59,10 @@ import java.util.ArrayList;
 import java.util.List;
 
 final class RtTerrainMesher {
+    private static final float[] EMPTY_POSITIONS = new float[0];
+    private static final int[] EMPTY_INDICES = new int[0];
+    private static final float[] EMPTY_SWAY = new float[0];
+
     /** world_common.slang {@code TERRAIN_PRIM_THIN_DIELECTRIC}: this translucent face bounds no volume. */
     private static final int TERRAIN_PRIM_THIN_DIELECTRIC = 2;
 
@@ -111,17 +117,19 @@ final class RtTerrainMesher {
         // records, which packSection then copies out. Opaque, cutout and translucent can all emit — a
         // translucent quad carries its own block light (the nether portal burns at level 11) — while water
         // never does (lava lives in the opaque bucket).
-        float[] lights = EMPTY_LIGHTS;
-        if (CausticaConfig.Rt.Lights.RIS_CANDIDATES.value() > 0) {
-            FloatArrayList collected = new FloatArrayList();
-            float minFill = CausticaConfig.Rt.Lights.MIN_FILL_RATIO.value();
-            collectLights(collected, mesh.opaque, materials, minFill);
-            collectLights(collected, mesh.cutout, materials, minFill);
-            collectLights(collected, mesh.translucent, materials, minFill);
-            if (!collected.isEmpty()) {
-                lights = collected.toFloatArray();
-            }
-        }
+        //
+        // Unconditional: the records are part of the section's geometry, not of a frame's settings. The
+        // per-quad loop is a material-id read that early-outs for non-emissive materials, and the grid
+        // scan runs only on quads that emit, so a section with nothing to sample pays almost nothing.
+        // Whether these records are published and sampled is decided per frame (RtTerrain's hierarchy
+        // gate and lights.ris-candidates), which is what lets the switch take effect on resident
+        // sections instead of waiting for a block edit to re-mesh them.
+        FloatArrayList collected = new FloatArrayList();
+        float minFill = CausticaConfig.Rt.Lights.MIN_FILL_RATIO.value();
+        collectLights(collected, mesh.opaque, materials, minFill);
+        collectLights(collected, mesh.cutout, materials, minFill);
+        collectLights(collected, mesh.translucent, materials, minFill);
+        float[] lights = collected.isEmpty() ? EMPTY_LIGHTS : collected.toFloatArray();
         Geom cutout = mesh.cutoutOrEmpty();
         RtAccel.OpacityMicromapInput ommInput =
                 RtTerrainOmm.buildInput(cutout.triCount(), cutout.cornerUv.elements(),
@@ -141,17 +149,34 @@ final class RtTerrainMesher {
 
     private static PackedSection packSection(SectionMesh mesh, float[] lights) {
         Geom[] buckets = mesh.buckets(); // { solid, cutout, translucent, water }, indexed by RtAccel.BUCKET_*
+        Geom cutoutGeom = buckets[RtAccel.BUCKET_CUTOUT];
+        int cutoutTris = cutoutGeom.triCount();
+        int cutoutVerts = cutoutGeom.verts.size() / 3;
+        int totalTris = 0;
+        for (Geom bucket : buckets) {
+            totalTris += bucket.triCount();
+        }
+        // A section can hold nothing but plants (its floor lies in the section below). Splitting then
+        // would leave the static index buffer empty, and a zero-triangle acceleration structure has no
+        // valid size to allocate. Those sections keep the unsplit layout and simply do not sway.
+        boolean splitCutout = cutoutTris > 0 && totalTris > cutoutTris;
         int vertFloats = 0, idxCount = 0, uvFloats = 0, primFloats = 0, triCount = 0;
         int[] bucketTris = new int[buckets.length];
+        int[] asTris = new int[buckets.length];
         for (int b = 0; b < buckets.length; b++) {
             vertFloats += buckets[b].verts.size();
-            idxCount += buckets[b].idx.size();
             uvFloats += buckets[b].cornerUv.size();
             primFloats += buckets[b].prim.size();
             bucketTris[b] = buckets[b].triCount();
             triCount += bucketTris[b];
+            // The cutout bucket is traced from its own acceleration structure, so this one stops at the
+            // other three; its own ranges are expressed against its own buffers below.
+            if (b != RtAccel.BUCKET_CUTOUT || !splitCutout) {
+                idxCount += buckets[b].idx.size();
+                asTris[b] = bucketTris[b];
+            }
         }
-        RtMaterialAbi.requireTriangleParity(primFloats, idxCount);
+        RtMaterialAbi.requireTriangleParity(primFloats, idxCount + (splitCutout ? cutoutTris * 3 : 0));
 
         float[] positions = new float[vertFloats];
         int[] indices = new int[idxCount];
@@ -159,32 +184,56 @@ final class RtTerrainMesher {
         float[] material = new float[primFloats];
         int[] triBase = new int[buckets.length];
         int posOff = 0, idxOff = 0, uvOff = 0, matOff = 0, vertBase = 0, triAcc = 0;
+        int cutoutVertOffset = 0;
         for (int b = 0; b < buckets.length; b++) {
             Geom geom = buckets[b];
             triBase[b] = triAcc;
             int vertSize = geom.verts.size();
+            if (b == RtAccel.BUCKET_CUTOUT) {
+                cutoutVertOffset = posOff;
+            }
             System.arraycopy(geom.verts.elements(), 0, positions, posOff, vertSize);
-            int idxSize = geom.idx.size();
-            int[] gi = geom.idx.elements();
-            if (vertBase == 0) {
-                System.arraycopy(gi, 0, indices, idxOff, idxSize);
-            } else {
-                for (int i = 0; i < idxSize; i++) {
-                    indices[idxOff + i] = gi[i] + vertBase;
+            if (b != RtAccel.BUCKET_CUTOUT || !splitCutout) {
+                int idxSize = geom.idx.size();
+                int[] gi = geom.idx.elements();
+                if (vertBase == 0) {
+                    System.arraycopy(gi, 0, indices, idxOff, idxSize);
+                } else {
+                    for (int i = 0; i < idxSize; i++) {
+                        indices[idxOff + i] = gi[i] + vertBase;
+                    }
                 }
+                idxOff += idxSize;
             }
             int uvSize = geom.cornerUv.size();
             System.arraycopy(geom.cornerUv.elements(), 0, uvs, uvOff, uvSize);
             int matSize = geom.prim.size();
             System.arraycopy(geom.prim.elements(), 0, material, matOff, matSize);
             posOff += vertSize;
-            idxOff += idxSize;
             uvOff += uvSize;
             matOff += matSize;
             vertBase += vertSize / 3;
             triAcc += bucketTris[b];
         }
-        return new PackedSection(positions, indices, uvs, material, bucketTris, triBase, lights);
+
+        // The cutout bucket's own vertex/index space: its indices are already 0-based against its own
+        // vertices, so a straight copy of both is all the separate geometry needs.
+        if (!splitCutout) {
+            return new PackedSection(positions, indices, uvs, material, asTris, triBase, lights,
+                    EMPTY_POSITIONS, EMPTY_INDICES, EMPTY_SWAY);
+        }
+        float[] foliagePositions = new float[cutoutVerts * 3];
+        System.arraycopy(positions, cutoutVertOffset, foliagePositions, 0, foliagePositions.length);
+        int[] foliageIndices = new int[cutoutTris * 3];
+        System.arraycopy(buckets[RtAccel.BUCKET_CUTOUT].idx.elements(), 0, foliageIndices, 0,
+                foliageIndices.length);
+        float[] foliageSway = new float[cutoutVerts * 2];
+        FloatArrayList weights = cutoutGeom.sway;
+        for (int i = 0, n = Math.min(foliageSway.length, weights.size()); i < n; i++) {
+            foliageSway[i] = weights.getFloat(i);
+        }
+        return new PackedSection(positions, indices, uvs, material, asTris, triBase, lights,
+                foliagePositions, foliageIndices, foliageSway);
     }
 
     private static void tessellate(BlockAndTintGetter region, BlockStateModelSet modelSet,
@@ -242,10 +291,24 @@ final class RtTerrainMesher {
     record CpuSection(PackedSection packed, RtAccel.OpacityMicromapInput opacityMicromap) {
     }
 
-    /** Worker-packed terrain payload; native preparation allocates buffers and bulk-copies these arrays.
-     *  {@code lights} = packed section-local RIS light records (possibly empty), CPU-side only. */
+    /**
+     * Worker-packed terrain payload; native preparation allocates buffers and bulk-copies these arrays.
+     * {@code lights} = packed section-local RIS light records (possibly empty), CPU-side only.
+     *
+     * <p>{@code indices} carries the solid, translucent and water buckets only: the cutout bucket's
+     * triangles live in {@code foliageIndices}/{@code foliagePositions} instead, because they are the one
+     * part of a section that moves with the wind and so needs its own acceleration structure. {@code asTris}
+     * are the build ranges that match ({@code asTris[CUTOUT] == 0}), while {@code triBase} keeps the full
+     * four-bucket primitive numbering the hit shader reads. {@code foliageSway} carries two lanes per
+     * foliage vertex: the bend weight (0 at the plant's base, 1 at the tip of a fully grown one, 0 for
+     * cutout geometry that is not a plant) and the plant's wind phase, constant over one plant.
+     */
     record PackedSection(float[] positions, int[] indices, float[] uvs, float[] material,
-                         int[] bucketTris, int[] triBase, float[] lights) {
+                         int[] asTris, int[] triBase, float[] lights,
+                         float[] foliagePositions, int[] foliageIndices, float[] foliageSway) {
+        int foliageTris() {
+            return foliageIndices.length / 3;
+        }
     }
 
 
@@ -337,6 +400,11 @@ final class RtTerrainMesher {
         final FloatArrayList prim;
         // One sprite per triangle for opacity micromap classification.
         final SpriteList ommSprites;
+        // Two lanes per vertex, parallel to {@link #verts}: the bend weight, then the plant's wind phase.
+        // Only the cutout bucket fills this; the others leave it empty because nothing else in a section
+        // moves. Both are constant across a quad's neighbours of the same plant, which is what keeps a
+        // cross model's two upright planes swinging as one object instead of shearing apart.
+        final FloatArrayList sway;
 
         Geom(int triCapacity) {
             int cap = Math.max(2, triCapacity);
@@ -346,6 +414,7 @@ final class RtTerrainMesher {
             cornerUv = new FloatArrayList(cap * 6);
             prim = new FloatArrayList(cap * 12);
             ommSprites = new SpriteList(cap);
+            sway = new FloatArrayList(quadCapacity * 8);
         }
 
         int triCount() {
@@ -358,6 +427,7 @@ final class RtTerrainMesher {
             cornerUv.clear();
             prim.clear();
             ommSprites.clear();
+            sway.clear();
         }
     }
 
@@ -413,17 +483,30 @@ final class RtTerrainMesher {
         float originX, originY, originZ;
         private final BlockPos.MutableBlockPos cullPos = new BlockPos.MutableBlockPos();
         private final java.util.function.Predicate<Direction> cullTest = this::isCulled;
+        private final BlockPos.MutableBlockPos swayProbe = new BlockPos.MutableBlockPos();
+        // Per-block wind answer, resolved once per flushBlock: whether this block's geometry may sway,
+        // whether it is whitelisted foliage (leaves) rather than a cross-model plant, and how many blocks of
+        // the same plant column sit below it (for the bend weight).
+        private boolean swaysBlock;
+        private boolean swaysLeaves;
+        private int plantBelow;
+        private int plantTotal = 1;
 
         // Coplanar-resolution: vanilla emits coincident quads that tie on depth in the BVH and flicker —
         // a block face's opaque base + its tinted cutout overlay (grass/snowy sides), and a cross model's
-        // two-sided faces. put() buffers a block's quads here; flushBlock() (called per block) nudges all
-        // but the first member of each coincident group outward along its own normal so each lands on its
-        // own plane (base stays, overlay moves in front so its cutout reveals the base; cross back-face
-        // separates from the front). Pooled — reset each block, never reallocated steady-state.
+        // two-sided faces. put() buffers a block's quads here; flushBlock() drops the duplicate back face of
+        // a sheet (one quad already renders both sides here) and nudges the remaining members of each
+        // coincident group outward along their own normals so each lands on its own plane (base stays,
+        // overlay moves in front so its cutout reveals the base). Pooled — reset each block, never
+        // reallocated steady-state.
         private static final float OFFSET = 2.0e-4f;         // outward nudge (blocks) to break coplanar depth ties
         private static final float TRANSLUCENT_INSET = 2.0e-4f; // inward recess (blocks) for glass/ice vs coplanar neighbours
         private static final float COINCIDENT_EPS = 1.0e-4f; // verts this close are "the same" point
         private static final int RESOLVE_CAP = 128;          // skip the O(n^2) resolve for pathological blocks
+        /** A quad whose normal is this close to horizontal is one of a cross model's upright planes. */
+        private static final float VERTICAL_QUAD_EPS = 0.3f;
+        /** Upper bound on the column scan a plant's bend weight is measured against, in blocks. */
+        private static final int MAX_PLANT_SPAN = 3;
         // A translucent block whose shape is thinner than this in any axis is a sheet, not a volume: vanilla
         // culls a pane's inner and neighbour-facing quads, so the only face the camera sees can be the one
         // that would be the far side of a box it never entered (see TERRAIN_PRIM_THIN_DIELECTRIC).
@@ -529,7 +612,9 @@ final class RtTerrainMesher {
             if (pendingCount == pending.size()) {
                 pending.add(new PendingQuad());
             }
-            return pending.get(pendingCount++);
+            PendingQuad q = pending.get(pendingCount++);
+            q.discard = false; // pooled across blocks; resolveCoplanar sets it per group
+            return q;
         }
 
         /** Drop the current block's buffered quads without emitting (a meshing throw left them partial). */
@@ -546,17 +631,151 @@ final class RtTerrainMesher {
             if (n >= 2 && n <= RESOLVE_CAP) {
                 resolveCoplanar(n);
             }
+            classifySway(n);
             for (int i = 0; i < n; i++) {
-                emit(pending.get(i));
+                PendingQuad q = pending.get(i);
+                if (!q.discard) {
+                    emit(q);
+                }
             }
             pendingCount = 0;
         }
 
         /**
-         * Union coincident quads (same 4 corners, any winding) into groups, then within each group keep the
-         * first member (the opaque/untinted base if present) in place and push the rest outward along their
-         * own normals by {@link #OFFSET} × rank. Same-normal layers (grass base/overlay) fan out along one
-         * direction; opposite-normal pairs (cross faces) separate because each moves along its own normal.
+         * Decide whether this block's geometry moves with the wind, and how tall the plant it belongs to
+         * is. A swayable plant is one whose whole model is upright planes — a cross model — and which
+         * carries no collision box: ferns, flowers, crops, sugar cane, vines, cobwebs. Both tests are
+         * needed and neither is a block list: a torch and a rail pass the collision test but have a
+         * horizontal face, so they stay put, and a flower pot is a box, so it does too.
+         *
+         * <p>Two whitelists answer "moves anyway" for the families the shape tests cannot see:
+         * {@link BlockTags#LEAVES}, and {@link #WHITELISTED_PLANTS} — short and tall grass, whose models
+         * are picked per position and are free to contain a plane tilted far enough to fail the upright
+         * test. A leaf block is a cube with a collision box, so its vertices carry a weight of 1 and a
+         * phase keyed to their own world position: a canopy then deforms as one continuous field and the
+         * edges neighbouring blocks share cannot come apart. A whitelisted plant still bends like any
+         * other plant — weight up the column, one phase for the block — because it throws its planes
+         * against each other if they lean by different amounts.
+         *
+         * <p>The column scan answers "where does this plant start". A two-block tall grass is meshed as
+         * two independent blocks; weighting each by its own local height would put weight 1 at the bottom
+         * block's tip and 0 at the top block's base, tearing the plant in half. Measuring against the whole
+         * column instead keeps the bend continuous across the seam and makes the upper block lean further
+         * than the lower one.
+         */
+        private void classifySway(int n) {
+            swaysBlock = false;
+            swaysLeaves = false;
+            plantBelow = 0;
+            plantTotal = 1;
+            if (state == null || view == null || pos == null) {
+                return;
+            }
+            if (state.is(BlockTags.LEAVES)) {
+                for (int i = 0; i < n; i++) {
+                    PendingQuad q = pending.get(i);
+                    if (!q.discard && q.cutout && !q.translucent) {
+                        swaysBlock = true;
+                        swaysLeaves = true;
+                        return;
+                    }
+                }
+                return;
+            }
+            boolean whitelisted = isWhitelistedPlant(state);
+            // Cheapest test first: a block with any horizontal face is a box, which is every block but
+            // the cross models, so the shape query below only runs for those.
+            boolean cutout = false;
+            for (int i = 0; i < n; i++) {
+                PendingQuad q = pending.get(i);
+                if (q.discard) {
+                    continue;
+                }
+                if (whitelisted) {
+                    cutout |= q.cutout && !q.translucent;
+                    continue;
+                }
+                if (Math.abs(q.ny) > VERTICAL_QUAD_EPS) {
+                    return;
+                }
+                cutout |= q.cutout;
+            }
+            if (!cutout) {
+                return;
+            }
+            if (!whitelisted && !state.getCollisionShape(view, pos).isEmpty()) {
+                return; // a solid plant-shaped block: a cactus, a mushroom block, a stem
+            }
+            int below = 0;
+            while (below < MAX_PLANT_SPAN && continuesColumn(swayProbe.setWithOffset(pos, 0, -below - 1, 0))) {
+                below++;
+            }
+            int above = 0;
+            while (above < MAX_PLANT_SPAN && continuesColumn(swayProbe.setWithOffset(pos, 0, above + 1, 0))) {
+                above++;
+            }
+            plantBelow = below;
+            plantTotal = below + above + 1;
+            swaysBlock = true;
+        }
+
+        /**
+         * Blocks that sway as plants although their models do not pass {@link #classifySway}'s shape test.
+         * Short and tall grass are here because their models are chosen per position: a variant is free to
+         * contain a plane tilted far enough (or a horizontal cap) to read as a box, and then the whole
+         * block would stand still. Both halves of tall grass are the same block, so the column scan below
+         * still spans them and the bend stays continuous across the seam.
+         */
+        private static boolean isWhitelistedPlant(BlockState state) {
+            return state.is(Blocks.SHORT_GRASS) || state.is(Blocks.TALL_GRASS);
+        }
+
+        /** True when the block at {@code p} is the kind of geometry a plant column continues through. */
+        private boolean continuesColumn(BlockPos p) {
+            BlockState s = view.getBlockState(p);
+            if (s.isAir() || !s.getFluidState().isEmpty()) {
+                return false;
+            }
+            if (s.getRenderShape() != RenderShape.MODEL) {
+                return false;
+            }
+            return s.getCollisionShape(view, p).isEmpty();
+        }
+
+        /** Bend weight of one corner: its height up the whole plant, 0 at the base and 1 at the tip. */
+        private float swayWeight(PendingQuad q, int corner) {
+            if (!swaysBlock) {
+                return 0f;
+            }
+            float local = q.y[corner] - originY;
+            float w = (plantBelow + local) / plantTotal;
+            return Math.max(0f, Math.min(1f, w));
+        }
+
+        /**
+         * Wind phase of this block's plant, in radians, shared by every corner of it. Neighbouring plants
+         * need different phases or a field moves as one sheet, but a phase that varied <em>within</em> a
+         * plant would shear it: a vanilla cross model is two upright planes, so the two halves would lean by
+         * different amounts and read as two quads moving against each other. Keying the phase off the block
+         * the plant stands on keeps each plant rigid in yaw while still rippling across the field. The
+         * section origin is added where the displacement is computed, not here.
+         */
+        private float plantPhase() {
+            return (originX + 0.5f) * 0.37f + (originZ + 0.5f) * 0.29f;
+        }
+
+        /**
+         * Union coincident quads (same 4 corners, any winding) into groups, drop the duplicate back face of a
+         * sheet, then within each surviving group keep the first member (the opaque/untinted base if
+         * present) in place and push the rest outward along their own normals by {@link #OFFSET} × rank.
+         * Same-normal layers (grass base/overlay) fan out along one direction.
+         *
+         * <p>A cross model carries a front face and a back face for each of its planes because vanilla
+         * rasterization culls one of them. This renderer traces both sides of a sheet from a single quad —
+         * the closest hit flips the geometric normal toward the viewer — so keeping the second copy only
+         * doubles the geometry and lets a ray leave through a transparent texel of the near face and land on
+         * the far face, whose sprite is the mirror image of the one it just passed: the plant draws as
+         * itself plus a mirrored twin in exactly the same place.
          */
         private void resolveCoplanar(int n) {
             int[] gid = gidScratch.length >= n ? gidScratch : (gidScratch = new int[n]);
@@ -578,12 +797,23 @@ final class RtTerrainMesher {
                 if (gid[r] != r) {
                     continue; // not a group representative
                 }
+                PendingQuad first = pending.get(r);
+                for (int k = r + 1; k < n; k++) {
+                    if (gid[k] != r) {
+                        continue;
+                    }
+                    PendingQuad q = pending.get(k);
+                    if (q.sprite == first.sprite && q.materialId == first.materialId
+                            && q.nx * first.nx + q.ny * first.ny + q.nz * first.nz < -0.5f) {
+                        q.discard = true; // the other side of the same sheet
+                    }
+                }
                 int rank = 0;
                 // Pass 1: bases (opaque + untinted) — the first stays put (rank 0), so the overlay lands in
                 // front of it. Pass 2: overlays (cutout or tinted) — always pushed outward.
                 for (int k = 0; k < n; k++) {
                     PendingQuad q = pending.get(k);
-                    if (gid[k] == r && !(q.cutout || q.tinted)) {
+                    if (gid[k] == r && !q.discard && !(q.cutout || q.tinted)) {
                         if (rank > 0) {
                             offset(q, OFFSET * rank);
                         }
@@ -592,7 +822,7 @@ final class RtTerrainMesher {
                 }
                 for (int k = 0; k < n; k++) {
                     PendingQuad q = pending.get(k);
-                    if (gid[k] == r && (q.cutout || q.tinted)) {
+                    if (gid[k] == r && !q.discard && (q.cutout || q.tinted)) {
                         if (rank > 0) {
                             offset(q, OFFSET * rank);
                         }
@@ -640,11 +870,21 @@ final class RtTerrainMesher {
                 offset(q, -TRANSLUCENT_INSET);
             }
             Geom g = q.translucent ? cur.translucent() : (q.cutout ? cur.cutout() : cur.opaque());
+            boolean swayTarget = q.cutout && !q.translucent;
+            float swayPhase = swayTarget && !swaysLeaves ? plantPhase() : 0f;
             int base = g.verts.size() / 3;
             for (int k = 0; k < 4; k++) {
                 g.verts.add(q.x[k]);
                 g.verts.add(q.y[k]);
                 g.verts.add(q.z[k]);
+                if (swayTarget) {
+                    // A leaf cube moves as a whole — every vertex at full weight — while a cross-model plant
+                    // ramps its weight up its stem. Leaves key their phase to the vertex's own position so a
+                    // canopy is one continuous field; a plant keys it to its block so its two planes cannot
+                    // shear apart.
+                    g.sway.add(swaysLeaves ? 1f : swayWeight(q, k));
+                    g.sway.add(swaysLeaves ? q.x[k] * 0.37f + q.z[k] * 0.29f : swayPhase);
+                }
             }
             IntArrayList idx = g.idx;
             idx.add(base);
@@ -686,6 +926,7 @@ final class RtTerrainMesher {
         boolean translucent; // TRANSLUCENT layer (stained glass / ice): colored-transmission dielectric
         boolean sheet; // translucent block thinner than a quarter block: a filter, not a volume boundary
         boolean tinted; // tintIndex >= 0 — the tinted member of a base+overlay pair
+        boolean discard; // the duplicate back face of a sheet resolveCoplanar already kept
         float tr, tg, tb, emission;
         int materialId;
         TextureAtlasSprite sprite;

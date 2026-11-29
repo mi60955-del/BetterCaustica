@@ -83,12 +83,16 @@ public final class RtEntityTextures {
     // file). Seeded with the block atlas = slot 0 (also the fallback). Items use a separate item atlas.
     private final Map<Identifier, Integer> atlasSlotCache = new HashMap<>();
     private final List<Pending> pending = new ArrayList<>(); // albedo slots awaiting descriptor upload
+    // Renderer-owned textures that live in the tail of the same bindless array (see externalSlot).
+    private final Map<String, Pending> externalSlots = new HashMap<>();
+    private int externalReserved;
     // Descriptor array capacity of the currently alive world pipeline. A higher config value applies after
     // reset/recreate; a lower value stops allocating new slots immediately without invalidating old ones.
     private int capacity = maxTextures();
     private int nextSlot = 1;
     // LRU bookkeeping for slot recycling: slot → the image view that owns it, and the frame that slot was
-    // last asked for. Both are sized to the slot limit on reset and indexed 1..slotLimit()-1.
+    // last asked for. Both are sized to the descriptor capacity on reset; entity allocation only ever
+    // hands out slots below slotLimit(), which excludes the reserved tail.
     private long[] slotView = new long[0];
     private long[] slotLastUsedFrame = new long[0];
     // Slot of the white fallback texture, reserved while the array is still empty so it is guaranteed to
@@ -501,9 +505,11 @@ public final class RtEntityTextures {
         atlasSlotCache.clear();
         atlasSlotCache.put(TextureAtlas.LOCATION_BLOCKS, 0); // block atlas = the slot-0 fallback
         pending.clear();
+        externalSlots.clear();
+        externalReserved = 0;
         nextSlot = 1;
         reservedWhiteSlot = 0;
-        int limit = slotLimit();
+        int limit = baseLimit();
         if (slotView.length != limit) {
             slotView = new long[limit];
             slotLastUsedFrame = new long[limit];
@@ -531,7 +537,51 @@ public final class RtEntityTextures {
     }
 
     private int slotLimit() {
+        return Math.max(1, baseLimit() - externalReserved);
+    }
+
+    /** Descriptor capacity available to normal entity textures, before renderer-owned tail slots. */
+    private int baseLimit() {
         return Math.min(capacity, maxTextures());
+    }
+
+    /**
+     * Reserve a stable bindless slot for a renderer-owned texture that no entity submission will ever
+     * request — Distant Horizons' block-ratio atlas. The slot is taken from the top of the array, so
+     * entity allocation never has to know it exists, and it is never recycled: the caller drains the
+     * previous reader before replacing it (see {@code DhLodTextures}).
+     *
+     * <p>Returns 0 when no tail slot is available or the view is unresolved; the feature that wants the
+     * texture then falls back to its untextured path.
+     */
+    public int externalSlot(String name, long view) {
+        if (view == 0L) {
+            return 0;
+        }
+        Pending previous = externalSlots.get(name);
+        if (previous != null && previous.view() == view) {
+            return previous.slot();
+        }
+        int slot;
+        if (previous != null) {
+            slot = previous.slot();
+        } else {
+            if (baseLimit() - externalReserved <= 1) {
+                return 0;
+            }
+            slot = baseLimit() - 1 - externalReserved;
+            externalReserved++;
+        }
+        if (slot >= slotView.length) {
+            slotView = Arrays.copyOf(slotView, slot + 1);
+            slotLastUsedFrame = Arrays.copyOf(slotLastUsedFrame, slot + 1);
+        }
+        Pending update = new Pending(slot, view);
+        externalSlots.put(name, update);
+        slotView[slot] = view;
+        slotLastUsedFrame[slot] = Long.MAX_VALUE; // never the coldest: recycling must not take it
+        pending.add(update);
+        return slot;
     }
 
     /** Recover the resource Identifier of {@code renderType}'s primary texture (Sampler0), or null. The

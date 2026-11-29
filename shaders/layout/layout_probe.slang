@@ -4,6 +4,7 @@
 import world_common;
 import display_common;
 import rain;
+import nee_at;
 
 struct WorldPushLayoutProbe {
     WorldPush values[2]; // array stride is the complete, tail-padded WorldPush byte size
@@ -17,9 +18,14 @@ struct ExposureStateLayoutProbe {
     ExposureState values[2]; // array stride is the complete, tail-padded ExposureState byte size
 };
 
+struct NeeAtStateLayoutProbe {
+    NeeAtState values[2]; // array stride is the complete, tail-padded NeeAtState byte size
+};
+
 [[vk::binding(0, 0)]] StructuredBuffer<WorldPushLayoutProbe, Std430DataLayout> worldPushLayoutProbe;
 [[vk::binding(1, 0)]] StructuredBuffer<MaterialHeaderLayoutProbe, Std430DataLayout> materialHeaderLayoutProbe;
 [[vk::binding(2, 0)]] StructuredBuffer<ExposureStateLayoutProbe, Std430DataLayout> exposureStateLayoutProbe;
+[[vk::binding(3, 0)]] StructuredBuffer<NeeAtStateLayoutProbe, Std430DataLayout> neeAtStateLayoutProbe;
 [[vk::push_constant]] WorldPushConstants pushConstantsLayoutProbe;
 
 [shader("compute")]
@@ -30,6 +36,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         float sink = worldPushLayoutProbe[0].values[0].invViewProj[0][0]
                 + materialHeaderLayoutProbe[0].values[0].params.x
                 + exposureStateLayoutProbe[0].values[0].previous
+                + float(neeAtStateLayoutProbe[0].values[0].lightCount)
                 + float(pushConstantsLayoutProbe.frameIndex);
     }
 }
@@ -87,8 +94,7 @@ void probePushAddr(uint3 id : SV_DispatchThreadID) {
     }
 }
 
-[[vk::push_constant]] BloomPush bloomPushProbe;
-[shader("compute")]
+[[vk::push_constant]] BloomPush bloomPushProbe;[shader("compute")]
 [numthreads(1, 1, 1)]
 void probeBloomPush(uint3 id : SV_DispatchThreadID) {
     if (id.x == 0xFFFFFFFFu) {
@@ -167,7 +173,7 @@ void probeDofPostRecombinePush(uint3 id : SV_DispatchThreadID) {
 void probeRainPush(uint3 id : SV_DispatchThreadID) {
     if (id.x == 0xFFFFFFFFu) {
         float sink = rainPushProbe.intensity + rainPushProbe.length + rainPushProbe.brightness
-                + float(rainPushProbe.dropCount);
+                + float(rainPushProbe.dropCount) + float(rainPushProbe.snow);
     }
 }
 
@@ -178,5 +184,18 @@ void probeStillDenoisePush(uint3 id : SV_DispatchThreadID) {
     if (id.x == 0xFFFFFFFFu) {
         float sink = float(stillDenoisePushProbe.mode) + float(stillDenoisePushProbe.step)
                 + stillDenoisePushProbe.sigma + stillDenoisePushProbe.amount;
+    }
+}
+
+// The NEE-AT bake's push block (shaders/pipelines/world/nee_at.slang). It is declared there rather than in
+// the bake's own bindings.slang so this probe can reach it: every pipeline has a module named `bindings`,
+// so only its own stage resolves that name.
+[[vk::push_constant]] NeeAtBakePush neeAtBakePushProbe;
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void probeNeeAtBakePush(uint3 id : SV_DispatchThreadID) {
+    if (id.x == 0xFFFFFFFFu) {
+        float sink = float(neeAtBakePushProbe.phase) + neeAtBakePushProbe.invGlobalPowerSum
+                + float(neeAtBakePushProbe.translationCount);
     }
 }

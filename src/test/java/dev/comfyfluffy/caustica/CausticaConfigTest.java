@@ -1,11 +1,53 @@
 package dev.comfyfluffy.caustica;
 
+import com.electronwill.nightconfig.core.CommentedConfig;
+import com.electronwill.nightconfig.toml.TomlFormat;
+import java.util.HashSet;
+import java.util.Set;
 import org.junit.jupiter.api.Test;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 final class CausticaConfigTest {
+    @Test
+    void everySettingWritesIntoATomlTree() {
+        // save() sets each setting through NightConfig's dotted-path write. A path that lands under
+        // another setting's leaf — a boolean at "volume.fog" with "volume.fog.layer-sun" beneath it —
+        // throws there, and because screens save from removed(), the settings page then cannot be
+        // closed at all. Writing the whole surface into a throwaway tree is the same call save makes,
+        // without touching the disk.
+        CausticaConfig.ensureRegistered();
+        CommentedConfig tree = TomlFormat.instance().createConfig();
+        for (CausticaConfig.RuntimeSetting<?> setting : CausticaConfig.settings()) {
+            assertDoesNotThrow(() -> setting.writeToFile(tree), setting.tomlPath());
+        }
+    }
+
+    @Test
+    void configPathsNeverNestUnderAnotherSettingsLeaf() {
+        // NightConfig splits a path on '.', so a boolean at "volume.fog" makes "volume.fog.layer-sun"
+        // an attempt to add a table under a boolean: every save throws, and since screens save from
+        // removed() the settings page stops being closable. Catch that shape here instead of in game.
+        CausticaConfig.ensureRegistered();
+        Set<String> paths = new HashSet<>();
+        for (CausticaConfig.RuntimeSetting<?> setting : CausticaConfig.settings()) {
+            assertTrue(paths.add(setting.tomlPath()), "duplicate config path " + setting.tomlPath());
+        }
+        // A holder whose static init failed is skipped by ensureRegistered, which would make this test
+        // pass by checking almost nothing.
+        assertTrue(paths.size() > 150, "only " + paths.size() + " settings registered");
+        for (String path : paths) {
+            for (int dot = path.indexOf('.'); dot >= 0; dot = path.indexOf('.', dot + 1)) {
+                String parent = path.substring(0, dot);
+                assertFalse(paths.contains(parent),
+                        path + " nests under " + parent + ", which is itself a setting value");
+            }
+        }
+    }
+
     @Test
     void invalidPeakNitsFallsBackToDefault() {
         CausticaConfig.IntSetting setting = CausticaConfig.Rt.Hdr.PEAK_NITS;
@@ -22,45 +64,27 @@ final class CausticaConfigTest {
     }
 
     @Test
-    void fogDayFactorFollowsTheDecaySlider() {
-        // Twilight owns the peak regardless of the slider.
-        assertEquals(1.0f, CausticaConfig.Rt.Volume.fogDayFactor(0.0f, 0.8f), 1e-4f);
-        // The shipped default: noon keeps 20% of the peak, midnight 25%.
-        assertEquals(0.20f, CausticaConfig.Rt.Volume.fogDayFactor(1.0f, 0.8f), 1e-4f);
-        assertEquals(0.25f, CausticaConfig.Rt.Volume.fogDayFactor(-1.0f, 0.8f), 1e-4f);
-        // No decay holds the density flat around the clock.
-        assertEquals(1.0f, CausticaConfig.Rt.Volume.fogDayFactor(1.0f, 0.0f), 1e-4f);
-        assertEquals(1.0f, CausticaConfig.Rt.Volume.fogDayFactor(-1.0f, 0.0f), 1e-4f);
-        // Full decay leaves fog only around sunrise and sunset.
-        assertEquals(0.0f, CausticaConfig.Rt.Volume.fogDayFactor(1.0f, 1.0f), 1e-4f);
-        assertEquals(0.0f, CausticaConfig.Rt.Volume.fogDayFactor(-1.0f, 1.0f), 1e-4f);
-    }
+    void swayMasterSwitchZeroesTheThrow() {
+        // A zero throw is what tells the sway pass to put every section back on the geometry it was
+        // meshed with, so the switch has to reach the throw and not only the settings screen.
+        CausticaConfig.BooleanSetting enabled = CausticaConfig.Rt.Foliage.SWAY_ENABLED;
+        CausticaConfig.FloatSetting strength = CausticaConfig.Rt.Foliage.SWAY_STRENGTH;
+        boolean wasEnabled = enabled.value();
+        float wasStrength = strength.value();
+        try {
+            enabled.set(true);
+            strength.set(1.0f);
+            assertEquals(0.25f, CausticaConfig.Rt.Foliage.swayThrow(), 1.0e-6f);
 
-    @Test
-    void boundaryExtinctionRampsDownToTheBandEdge() {
-        float ramp = 96f;
-        float peak = 0.06f;
-        // Full density at the wall — and outside the border, where the distance goes negative, it stays
-        // there rather than running the ramp backwards.
-        assertEquals(peak, CausticaConfig.Rt.Volume.boundaryExtinction(0.0, ramp, peak), 0.0f);
-        assertEquals(peak, CausticaConfig.Rt.Volume.boundaryExtinction(-12.0, ramp, peak), 0.0f);
-        // Nothing at or past the band's edge. The ordinary case is a default overworld border about 30
-        // million blocks out, which must land on exactly zero and not on a rounding residue.
-        assertEquals(0.0f, CausticaConfig.Rt.Volume.boundaryExtinction(ramp, ramp, peak), 0.0f);
-        assertEquals(0.0f, CausticaConfig.Rt.Volume.boundaryExtinction(2.99e7, ramp, peak), 0.0f);
-        // Every step toward the border adds density, and the square keeps the band's outer half below a
-        // quarter of the peak: the veil announces itself late instead of dimming the whole approach.
-        float previous = 0.0f;
-        for (double d = ramp; d >= 0.0; d -= 3.0) {
-            float sigma = CausticaConfig.Rt.Volume.boundaryExtinction(d, ramp, peak);
-            assertTrue(sigma >= previous, "density must grow as the border gets closer at d=" + d);
-            previous = sigma;
+            enabled.set(false);
+            assertEquals(0.0f, CausticaConfig.Rt.Foliage.swayThrow(), 0.0f);
+
+            enabled.set(true);
+            strength.set(0.0f);
+            assertEquals(0.0f, CausticaConfig.Rt.Foliage.swayThrow(), 0.0f);
+        } finally {
+            strength.set(wasStrength);
+            enabled.set(wasEnabled);
         }
-        assertEquals(peak * 0.25f, CausticaConfig.Rt.Volume.boundaryExtinction(ramp * 0.5, ramp, peak),
-                1.0e-6f);
-        // Either dial at zero zeroes the feature, including the ramp: no division by the band width
-        // reaches the shader as an infinite density.
-        assertEquals(0.0f, CausticaConfig.Rt.Volume.boundaryExtinction(0.0, 0.0f, peak), 0.0f);
-        assertEquals(0.0f, CausticaConfig.Rt.Volume.boundaryExtinction(0.0, ramp, 0.0f), 0.0f);
     }
 }

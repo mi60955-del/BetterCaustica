@@ -77,15 +77,25 @@ final class RisMergeTest {
             String variable = declared.group(3);
             assertEquals(expectedLanes(format), lanes,
                     () -> variable + " declares " + format + " but a float" + lanes + " texel");
-            // The allocation site names each image with a label starting "reservoir", and the sample pair
-            // with "reservoir sample", so the label picks which declaration the format must agree with.
-            String labelPrefix = variable.startsWith("reservoirSample") ? "reservoir sample " : "reservoir ";
+            // The allocation site names each image with a label starting "reservoir", the sample pairs with
+            // "reservoir sample" and "reservoir backup sample", and the backup weight pair with
+            // "reservoir backup", so the label picks which declaration the format must agree with.
+            String labelPrefix;
+            if (variable.startsWith("reservoirBackupSample")) {
+                labelPrefix = "reservoir backup sample ";
+            } else if (variable.startsWith("reservoirBackup")) {
+                labelPrefix = "reservoir backup ";
+            } else if (variable.startsWith("reservoirSample")) {
+                labelPrefix = "reservoir sample ";
+            } else {
+                labelPrefix = "reservoir ";
+            }
             String vk = firstVkFormatForLabel(composite, labelPrefix);
             assertEquals(expectedVkFormat(format), vk,
                     () -> variable + " is declared " + format + " in the shader but allocated as " + vk);
             checked++;
         }
-        assertEquals(4, checked, "expected prev/cur plus the sample pair to be declared");
+        assertEquals(8, checked, "expected prev/cur plus the sample pair on both layers to be declared");
     }
 
     private static String firstVkFormatForLabel(String composite, String labelPrefix) {
@@ -100,13 +110,16 @@ final class RisMergeTest {
         String shader = read(SHADER);
         // The merge reads lane 1 as a W and multiplies it by p-hat and an admitted count. Storing the raw
         // weight sum there instead would silently double-normalise, so the writer and the reader have to be
-        // pinned together.
+        // pinned together. Both layers are written through storeReservoirLayer, so both lanes are pinned
+        // here and the backup must use the same lanes as the primary.
         assertTrue(Pattern.compile("stream\\.W\\s*=\\s*stored\\.y;").matcher(shader).find(),
                 "lane 1 is read as the weight the survivor was selected under; expected stream.W = stored.y");
-        assertTrue(Pattern.compile("reservoirCur\\[pix]\\s*=\\s*float4\\(float\\(\\w+\\.lightIndex\\),\\s*"
-                        + "\\w+\\.W,\\s*\\w+\\.M,\\s*depth\\);")
-                        .matcher(shader).find(),
+        String lanes = "\\s*=\\s*float4\\(float\\(([\\w.]+)\\.lightIndex\\),\\s*"
+                + "([\\w.]+)\\.W,\\s*([\\w.]+)\\.M,\\s*depth\\);";
+        assertTrue(Pattern.compile("reservoirCur\\[pix]" + lanes).matcher(shader).find(),
                 "lane 1 must be written from the reservoir's W, not its wSum");
+        assertTrue(Pattern.compile("reservoirBackupCur\\[pix]" + lanes).matcher(shader).find(),
+                "the backup layer must persist the same lanes as the primary");
     }
 
     // ---------------------------------------------------------------------------------------------

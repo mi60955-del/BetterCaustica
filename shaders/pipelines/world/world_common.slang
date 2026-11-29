@@ -60,6 +60,23 @@ public struct WorldPushConstants {
     // (0 = no standing water); w reserved. The anchor rides here rather than through WorldPush because the
     // closest-hit material path must not pay an extra device load per hit for a frame constant.
     public float4 puddleParams;
+    // Host-armed indirect-trace counters (RtTraceStats): a uint block the raygen updates with atomics and
+    // the host copies back a frame later. Zero disables every write. It rides the push block because the
+    // reservoir shading path in lighting.slang counts shadow rays and layer outcomes, and that path must
+    // not pay an extra WorldPush dereference per shadow ray just to find the counter base.
+    public uint64_t traceStatsAddr;
+    // RTXDI's DI reservoir buffer: three screen-tiled arrays of packed reservoirs, addressed directly
+    // because the library indexes it as an array of typed records and a descriptor would buy nothing
+    // for a buffer only the raygen touches. Zero disables the RTXDI pass.
+    public uint64_t rtxdiReservoirAddr;
+    // Spatial resampling's neighbour table: 2D offsets in the unit disc, indexed by
+    // RTXDI_CalculateSpatialNeighborOffsetIndex. Zero disables the spatial pass.
+    public uint64_t rtxdiNeighborOffsetAddr;
+    // Count of entries in that table minus one; the library masks its neighbour sequence with it.
+    public uint rtxdiNeighborOffsetMask;
+    // Emitter candidates per pixel for the RTXDI initial reservoir: drawn from the same section light
+    // grid and global alias table the renderer's emitter RIS uses, so it tracks that sampler's quality.
+    public uint rtxdiSamples;
 };
 
 // materialToggles bits. Each one gates a material feature the renderer would otherwise apply whenever the
@@ -80,21 +97,19 @@ public static const int PARALLAX_STYLE_SHARP = 1;
 
 // worldPush.flags volumetric bits (Java mirrors them in RtComposite). Every bit is clear by default, so a
 // frame rendered before the volumetrics existed is bit-identical to one after: the flags gate every
-// volume.slang read, the WorldPush volume block rides along inert.
+// itrp_volume.slang read, the WorldPush volume block rides along inert.
 // The world border's haze joins the height fog's medium instead of bringing its own bit: Java sets this
 // one when either is on, and every consumer that asks "is there air fog on this segment" gets both.
-public static const uint WORLD_FLAG_FOG = 1u << 7u;           // analytic/marched height fog + border haze
-public static const uint WORLD_FLAG_CLOUD = 1u << 8u;         // visible cloud layer (sheet, walk, out-scatter)
-public static const uint WORLD_FLAG_WATER_FOG = 1u << 9u;      // the water body's own in-scatter
-public static const uint WORLD_FLAG_VOLUME_SHADOW = 1u << 10u; // fog in-scatter's sun shadow ray
-public static const uint WORLD_FLAG_VOLUME_MARCH = 1u << 11u;  // marched tier (clear = analytic)
+public static const uint WORLD_FLAG_FOG = 1u << 7u;           // air fog: height fog + the patchy band
+public static const uint WORLD_FLAG_CLOUD = 1u << 8u;         // visible cloud layer (the marched deck)
+public static const uint WORLD_FLAG_WATER_FOG = 1u << 9u;     // the water body's own in-scatter
+public static const uint WORLD_FLAG_VOLUME_SHADOW = 1u << 10u; // the water body's sun probe
+// The rain's own aerial perspective (volume.slang's rain section). Independent of WORLD_FLAG_FOG: it
+// is not the height fog dialled up, it is the aerosol a downpour carries, and it is up for exactly as
+// long as the weather is raining. The host routes such a frame to the full raygen records for the same
+// reason the edge fade needs them: the term lives in the volume path.
+public static const uint WORLD_FLAG_RAIN_FOG = 1u << 11u;
 public static const uint WORLD_FLAG_VOLUME_DEBUG = 1u << 12u;  // write the volume debug image
-// Volumetric cloud slab: with this up the visible cloud layer is walked through instead of crossed
-// once. It is a separate bit from WORLD_FLAG_CLOUD on purpose — the planar sheet stays the fallback.
-// The shadow field is an independent consumer and reads WORLD_FLAG_CLOUD_SHADOW instead.
-public static const uint WORLD_FLAG_CLOUD_VOLUMETRIC = 1u << 13u;
-// Clear-air sun shafts (the god-ray layer that does not need the height fog to exist).
-public static const uint WORLD_FLAG_SHAFTS = 1u << 14u;
 // The render edge's fade (volume.slang's edge section). Deliberately independent of WORLD_FLAG_FOG: the
 // fade is a blend of the finished segment toward the sky, not a medium, so it works with every volumetric
 // switch off. The host still routes such a frame to the full raygen records, whose code carries it.
@@ -105,20 +120,39 @@ public static const uint WORLD_FLAG_EDGE_FADE = 1u << 16u;
 // RtComposite), because the same image is the per-pixel blur ceiling's history and a manual focus has no
 // meter to serve.
 public static const uint WORLD_FLAG_DOF_REFLECTION = 1u << 17u;
-// The cloud deck's out-scattering on rays that terminate on geometry. sky.rmiss only shades rays that
-// escape to the sky, so without this the deck is invisible in front of a surface: terrain seen from
-// above it, and a reflection or refraction that ends on a hillside behind it. Those segments get the
-// sheet's own scattered radiance plus its Beer-Lambert transmittance over the part of the segment that
-// actually crosses the layer.
-public static const uint WORLD_FLAG_CLOUD_OUTSCATTER = 1u << 18u;
 // Path-continuation Russian roulette kill switch. Up means the two roulette sites in indirect.rgen
 // let every path run to the bounce cap: unbiased for A/B comparisons of deeper-bounce changes, at
 // the cost of the frames the roulette was saving. Clear (the default) keeps the estimator as tuned.
 public static const uint WORLD_FLAG_RR_DISABLED = 1u << 19u;
-// The cloud layer's shadow field, shared by NEE, fog sun legs and sun shafts. It is independent of
-// WORLD_FLAG_CLOUD: looking away from the sky can keep ground shadows while the visible layer is off,
-// and a frame with no visible cloud and no relevant ground shadow can select a no-cloud raygen.
+// The cloud layer's shadow field, shared by NEE and the fog's sun legs. It is independent of
+// WORLD_FLAG_CLOUD: looking away from the sky can keep ground shadows while the visible layer is off.
 public static const uint WORLD_FLAG_CLOUD_SHADOW = 1u << 20u;
+// Tiered emitter sampling (lighting.slang): the first shaded surface draws the full candidate count,
+// later surfaces draw a quarter, a vertex deeper than the RIS depth cap draws none, and an in-grid cell
+// with no light spans skips the candidate walk and its shadow ray entirely. Raised by
+// lights.ris-tiered; clear (the default) keeps a uniform candidate count at every shaded surface.
+public static const uint WORLD_FLAG_RIS_TIERED = 1u << 18u;
+// Single-layer emitter reservoir: the backup layer exists only to re-sample a fully occluded primary
+// with a second shadow ray, so raising this flag drops that layer and its ray. Raised by
+// lights.ris-backup-layer being clear; the flag stays clear in the default frame so the pair is unchanged.
+public static const uint WORLD_FLAG_RIS_SINGLE_LAYER = 1u << 23u;
+// Simple temporal reuse: merge only this pixel's own previous reservoir and keep this frame's survivor,
+// instead of borrowing from neighbours and drawing between two history layers. Raised by
+// lights.simple-temporal-reuse; it selects a different merge inside the same raygen record.
+public static const uint WORLD_FLAG_RIS_SIMPLE_TEMPORAL = 1u << 24u;
+// Cloud mode: 0 = off, 1 = the marched cumulus deck. itrp_volume.slang reads it out of the flags, so
+// the mode travels with every other per-frame switch and the raygen records stay the only A/B seam.
+public static const uint WORLD_CLOUD_MODE_SHIFT = 21u;
+public static const uint WORLD_CLOUD_MODE_MASK = 1u;
+// Direct lighting comes from the RTXDI raygen instead of this pass's own emitter RIS: the primary
+// surface's direct term is added by rtxdi.rgen.slang and the path tracer must not add it a second time.
+// Raised by rtxdi.enabled; clear (the default) leaves every existing record untouched.
+public static const uint WORLD_FLAG_RTXDI_DI = 1u << 25u;
+// The emitter sampler takes its candidates from NEE-AT's baked distributions instead of the static alias
+// tables and section grid. Raised by lights.nee-at; the frame's own cost is the bake, and the tracer's
+// estimate is unchanged because every candidate is still weighted by the probability it was drawn with.
+// Mutually exclusive with WORLD_FLAG_RTXDI_DI: both own the bounce-0 direct term.
+public static const uint WORLD_FLAG_NEE_AT = 1u << 26u;
 
 // Minimal push block for the compute passes that only need to dereference the frame's WorldPush: the sky
 // LUT bakes read sun/moon/look state from the same BDA slot the trace does, so there is exactly one
@@ -140,6 +174,13 @@ public struct WorldPush {
     public float3   camOffset;
     public uint     frameIndex;
     public float4x4 prevViewProj;
+    // Inverse of prevViewProj, so the reuse gate can take a previous-frame texel and the depth stored
+    // with it back to the point that wrote them. Testing that point against the current pixel's tangent
+    // plane is what the depth-only comparison cannot do, and it is the only way to tell a neighbour
+    // lying on the same surface from one whose depth merely happens to match.
+    public float4x4 prevInvViewProj;
+    // Current camera position minus the previous one, in blocks. prevViewProj is previous-camera-relative,
+    // so a current-camera-relative point p reaches that space as p + camDelta.
     public float3   camDelta;
     public uint     spp;
     public float2   jitter;
@@ -188,8 +229,13 @@ public struct WorldPush {
     public float4   sunUv;            // vanilla sun sprite atlas rect (u0,v0,u1,v1)
     public float4   moonUv;           // vanilla current-moon-phase sprite atlas rect
     public float4   endFlashUv;       // vanilla end_flash sprite atlas rect (u0,v0,u1,v1)
-    public float4   waterParams;      // xyz linear ACEScg camera-biome water tint, w wave time (s)
-    public float4   waterAnchor;      // xy world-stable wave-domain anchor, z previous wave time
+    public float4   waterParams;      // xyz linear ACEScg camera-biome water tint, w shared clock (s)
+    // The wave field belongs to the world, not to the rebase origin: these per-band terms let a rebased
+    // shading position rebuild the world-locked phase, so crossing a rebase boundary moves nothing.
+    // One entry per wavelength band, in WAVE_BAND_LAMBDA order; the host builds all three together.
+    public float4   wavePhase[7];     // xyz heading anchor phase (rad), w current clock phase (rad)
+    public float4   wavePrevious[7];  // x previous clock phase (rad), yz fractional lattice shift
+    public int4     waveCellOffset[7];// xy integer shift of the warp's noise lattice (cells)
     // Wave-shape controls from the Video Settings water page: x height scale, y wavelength scale,
     // z wave-clock rate. All 1 reproduces the authored spectrum; w reserved.
     public float4   waterWave;
@@ -235,57 +281,30 @@ public struct WorldPush {
     // it and advances one full cycle per in-game day. Not a wall-clock seconds value: feeding it seconds
     // runs the scroll ~1200x too fast.
     public float    endPortalTime;
-    // ---- Volumetric block (see volume.slang). Every field is zero while its feature is off, so a
-    // default frame pushes an inert block and the shaders gate on the flags bits before reading it.
-    // x Rayleigh density at the base (1/block — volume.slang multiplies it by FOG_RAYLEIGH_COEFF, so
-    // a value of 0.0005 becomes an extinction of ~0.46/block in blue and ~0.12 in red), y height scale
-    // H (block), z fog base height (REBASED blocks — Java subtracts the terrain origin, the same
-    // anchoring waterAnchor uses), w Henyey–Greenstein anisotropy (0 for Rayleigh air).
-    public float4   fog0;
-    // x/z the Java-accumulated wind drift (blocks, per axis, each axis pre-wrapped in whole
-    // 4096-block periods — the fog lattice's exact period, so a wrap is invisible by
-    // construction), z noise amplitude 0..1, w the shadow-cull floor (fogShadowFloor reads it;
-    // unlike the drift lanes it is valid on both fog tiers).
-    public float4   fog1;
-    // xyz single-scatter albedo (ACEScg linear, also the sigmaS/sigmaT ratio), w ambient-term weight.
-    public float4   fogColor;
-    // x the cloud stack's coverage threshold (0 = inert: every consumer early-outs, which is what the
-    // whole block rides on), y the cumulus base (rebased blocks), z the height scale the two cumulus
-    // decks derive from, w the density multiplier.
-    public float4   cloud0;
-    // x the volumetric tier's sun-leg sample count (0 = inert, clamped to 1: the single midpoint tap
-    // the tier shipped with; only the march reads it), y the weather's share of the
-    // coverage lift above 0..1, z the patchiness (how far the large field outweighs the fine one), w
-    // the visible layer's fade distance (blocks; the shadow field has no per-ray fade, its relevance
-    // is decided by the host's cloud-shadow gate).
-    public float4   cloud1;
-    // xy the EXACT terrain origin in world blocks (fp32; the noise tiles are sampled in absolute
-    // world XZ, so this anchor must not wrap), zw the Java-accumulated cloud wind drift per axis
-    // (unwrapped; the accumulator is a double and only sheds sub-block precision past millions of
-    // blocks of drift).
-    public float4   cloud2;
-    // x the horizontal noise scale as a multiple of the layer tables' authored footprint, y the detail
-    // dial (1 = the close view's erosion cut and the cirrus filament curl, 0 = the smooth un-eroded
-    // body and unwarped sheet the shadow field and light legs read), z the flow phase (seconds
-    // Java-accumulated on the wave clock behind the flow dial, wrapped to
-    // stay inside fp32's precise range; it scrolls the fine detail against the body), w the deck's
-    // ambient-term weight.
-    public float4   cloudColor;
     // x rain level 0..1, y thunder level 0..1, z the Rain Sky Darkening dial 0..1 (how much the weather
     // dims the sky; 0 leaves the atmosphere clear above a storm), w the previous frame's rain level
     // (temporal-stability work interpolates toward it rather than jumping on a weather change).
     public float4   weather;
-    // x the fog march's step count, y its jitter strength 0..1, z the cloud shadow field's per-deck
-    // sample count (0 = inert, clamped to 1: the single mid-plane crossing the field shipped with),
-    // w the volumetric cloud slab's step budget (0 = the planar fallback).
-    public float4   volumeParams;
-    // ---- The world border's haze. x extinction (1/block; 0 = the feature is off, the same zero-when-inert
-    // invariant the rest of the block keeps), yzw reserved. It is a flat addition to the height fog's medium
-    // rather than a layer of its own: same albedo, same phase, same sun and sky terms, and the same flag, so
-    // it shares the fog's transmittance instead of composing a second one. yzw reserved because the ramp that
-    // produces x is a CPU-side scalar (see volume.slang's boundary section) and has nothing else to hand the
-    // shaders.
-    public float4   boundaryFog;
+    // ---- Cloud layer (itrp_volume.slang). Every lane is inert while the cloud mode is 0.
+    // xyz the camera in the field's own space: rebased XZ (the noise lattice stays small far from
+    // the origin) and ABSOLUTE Y (the deck altitude is a world height); w the rain level.
+    public float4   cloudWorld;
+    // x wind speed (scales the clock the deck's drift runs on), y rain response (how strongly weather
+    // closes and thickens the deck), z the cloud-shadow look switch (0 = shadows on), w unused.
+    public float4   cloudParams;
+    // The deck's own option set.
+    public float4   cloudVolume0; // base altitude (abs Y), thickness, coverage clear, coverage rain
+    public float4   cloudVolume1; // density, scale, sunlight clear, sunlight rain
+    public float4   cloudVolume2; // skylight, base noise scale, detail noise scale, detail strength
+    public float4   cloudVolume3; // coverage noise offset, quality, rain density (0 = clear), rain scale
+    // Patchy fog band ("sea of clouds"): 0 strength = off.
+    public float4   fogLayer0;    // bottom abs Y, centre abs Y (densest), falloff above centre, strength
+    public float4   fogLayer1;    // patch coverage, ambient gain, sunlight gain, sunlight absorption
+    // x height falloff of the uniform fog (blocks), y rain gain, z far haze, w sun in-scatter gain.
+    public float4   fogControl;
+    // x the camera's own sky access 0..1 (gates both air layers, so a cave stays clear), y the
+    // uniform fog's base density multiplier, z the fog band's even veil, w the fog's sea level Y.
+    public float4   fogGate;
     // ---- The render edge's fade. x peak coverage 0..1 (0 = the feature is off, the same zero-when-inert
     // invariant the rest of the block keeps), y the distance from the EYE at which the fade begins, z the
     // render edge itself — the distance at which the coverage reaches x, and past which there is no loaded
@@ -296,25 +315,12 @@ public struct WorldPush {
     // camera, which is what makes a reflection of the far world carry the same fade the direct view does.
     public float4   edgeFade;
     // ---- Water-volume block (the water body's own medium). x the body's single-scatter fraction
-    // sigmaS/sigmaT in 0..1 (0 = the fog is off, the same zero-when-inert invariant the rest of the
-    // block keeps); y the Henyey–Greenstein g of the body's phase; z the sky term's weight, a multiple
-    // of the irradiance the surface lets through; w the surface plane the ambient term attenuates
-    // against, in REBASED blocks (the sea level minus the terrain origin, the same anchoring fog0.z
-    // uses). yz are read only through x, so a zero x leaves them inert.
+    // sigmaS/sigmaT in 0..1 (0 = the body's in-scatter is off, the same zero-when-inert invariant the
+    // rest of the block keeps); y the Henyey–Greenstein g of the body's phase; z the sky term's weight,
+    // a multiple of the irradiance the surface lets through; w the surface plane the ambient term
+    // attenuates against, in REBASED blocks (the sea level minus the terrain origin, the same anchoring
+    // the fog's sea level uses). yz are read only through x, so a zero x leaves them inert.
     public float4   water1;
-    // ---- Clear-air sun shafts (volume.slang's shaft integrator). x extinction (1/block; 0 = the
-    // feature is off, the same zero-when-inert invariant the rest of the block keeps), y the
-    // Henyey–Greenstein anisotropy of the shaft phase, z the integration reach in blocks, w the
-    // strength multiplier applied to the finished in-scatter. The medium is uniform in height on
-    // purpose: a beam is the projection of its occluder's shadow volume, so a ground-hugging profile
-    // would tilt every beam toward the horizon.
-    public float4   shaft;
-    // ---- Underwater sun shafts. x extinction of the dedicated water shaft medium (1/block; 0 = the
-    // feature is off). Deliberately NOT the water body's own scattering (water1.x): that fraction also
-    // drives the body's ambient glow, and a player who wants beams without the milky water it brings
-    // has no way to separate the two. This is its own medium, with its own density, lit by the same
-    // shaft integrator; yzw are reserved (the phase anisotropy is the water body's, read from Medium).
-    public float4   waterShaft;
     // ---- Enchantment overlay (the "glint" on enchanted equipment). Vanilla does not animate the glint
     // texture: it scrolls a fixed pattern over the geometry with a texture matrix, so the frame's
     // translation of that matrix is the whole animation and it is pushed here instead of being
@@ -361,6 +367,28 @@ public struct WorldPush {
     public float4   probeOrigin;
     public uint     probeParity;
     public uint     probeEnabled;
+    // Adaptive per-pixel sample count: one uint per render pixel, maintained across frames by the vertex
+    // that owns the pixel's reservoir write-back. Zero means the pixel has no target yet and reads as the
+    // base spp. sppMapAddr is 0 when the feature is off; adaptiveSppMax caps a pixel's target.
+    public uint64_t sppMapAddr;
+    public uint     adaptiveSppMax;
+    // ---- Sampling controls, the two noise dials Cycles exposes and this renderer copies: every lane is
+    // inert at zero, so a frame with all three at their default renders exactly what it rendered before
+    // they existed. They ride here rather than in the push constants because the path loop reads them at
+    // every vertex and the closest-hit shader never does.
+    // x/y: Sample Clamp, direct (the contribution at the path's first shaded vertex) and indirect (every
+    // deeper vertex, and whatever a deeper ray finds at the sky). The dial is in pre-exposed image units —
+    // the key level the still accumulator sums — so one number means the same thing in a cave and at
+    // noon; a contribution whose channel sum exceeds three times it is scaled down to that sum, which
+    // keeps its hue and only ever lowers the estimate.
+    // z: Filter Glossy. A glossy lobe met by a path whose rarest sampling decision so far had probability
+    // p is widened to the GGX alpha (1 - p / z)^(1/2) / 2, so a path that only exists because of an
+    // unlikely bounce spreads its contribution over the lobe instead of landing on one texel as a dot.
+    public float4   sampling;
+    // NEE-AT state for this frame (nee_at.slang), or 0 when the feature is off and the emitter sampler must
+    // keep using the alias tables and the section grid. It rides here rather than in the push constants
+    // because only the raygen reads it, and the push block is already at the size every hit shader pays for.
+    public uint64_t neeAtStateAddress;
 };
 
 // Direction toward a celestial body sitting `angleRad` along its arc, tilted by the dimension's noon tilt.
@@ -392,6 +420,55 @@ public struct Light {
     public uint   section;  // 10:10:10 grid-relative section coord + bit 30 normal-flip
 };
 
+// R11G11B10 decode: 6-bit mantissa for red and green, 5-bit for blue, 5-bit exponent biased by 15.
+public float unpackUnsignedFloat(uint bits, uint mantissaBits) {
+    uint mantissaMask = (1u << mantissaBits) - 1u;
+    uint mantissa = bits & mantissaMask;
+    uint exponent = (bits >> mantissaBits) & 31u;
+    if (exponent == 0u) {
+        return float(mantissa) * exp2(float(1 - 15 - int(mantissaBits)));
+    }
+    return (1.0 + float(mantissa) / float(1u << mantissaBits))
+            * exp2(float(int(exponent) - 15));
+}
+
+public float3 lightRadiance(Light light) {
+    uint packed = light.le;
+    return float3(unpackUnsignedFloat(packed & 0x7ffu, 6u),
+            unpackUnsignedFloat((packed >> 11u) & 0x7ffu, 6u),
+            unpackUnsignedFloat((packed >> 22u) & 0x3ffu, 5u));
+}
+
+public int3 lightSectionCoord(Light light) {
+    uint packed = light.section;
+    return int3(int(packed & 0x3ffu), int((packed >> 10u) & 0x3ffu),
+            int((packed >> 20u) & 0x3ffu));
+}
+
+// The half axes share three lanes two-at-a-time; see the Light record above.
+public float3 lightHalfU(Light light) {
+    return float3(unpackHalf2(light.halfUxy), unpackHalf2(light.halfUzVx).x);
+}
+
+public float3 lightHalfV(Light light) {
+    return float3(unpackHalf2(light.halfUzVx).y, unpackHalf2(light.halfVyz));
+}
+
+// U x V drives both the emitter normal and the rectangle area, so it is computed once and shared.
+public float3 lightCrossUV(Light light) {
+    return cross(lightHalfU(light), lightHalfV(light));
+}
+
+// The rect spans 2U x 2V, so its area is 4|U x V|.
+public float lightArea(Light light) {
+    return 4.0 * length(lightCrossUV(light));
+}
+
+public float3 lightGeometricNormal(Light light) {
+    float3 normal = normalize(lightCrossUV(light));
+    return (light.section & 0x40000000u) != 0u ? -normal : normal;
+}
+
 // Eight-byte Vose alias-table column. PDFs are reconstructed from the selected Light.
 public struct LightAlias {
     public uint  aliasIndex;
@@ -420,12 +497,6 @@ public static const uint TERRAIN_PRIM_IN_LIGHT_BUFFER = 1u;
 // (a pane, a decorative layer), so the face never bounds a volume — see PAYLOAD_DIELECTRIC_THIN. Set by
 // RtTerrainMesher, which is the only place that knows the block's shape.
 public static const uint TERRAIN_PRIM_THIN_DIELECTRIC = 2u;
-// TerrainPrim.materialId sentinel for Distant Horizons LOD cells. Chosen as the bit pattern of Float.MAX
-// (a normal float), so it survives the float-lane round trip through the prim buffer unchanged and can
-// never collide with a real material-table index. RtDhLodScene's mesher stamps it; world.rchit branches
-// to the flat-colour LOD path on it before any material-table dereference.
-public static const uint MATERIAL_ID_LOD = 0x7F7FFFFFu;
-
 // Largest finite half. Producers of fp16 HDR storage clamp to this instead of letting the conversion
 // round up to +inf and propagate as NaN — world.rgen's rgba16f outImage store most of all, which is the
 // one place the whole path integral's absolute radiance meets a half.
@@ -501,10 +572,10 @@ public static const uint PAYLOAD_GUIDE_STABLE = 512u;
 // glint as an additive pass over exactly this surface, so the overlay's radiance rides the payload's
 // overlay lane and the raygen adds it once alongside this hit's shading.
 public static const uint PAYLOAD_GLINT_OVERLAY = 2048u;
-// Set on a Distant Horizons LOD cell hit. LOD cells are the replacement far field beyond the traced
-// world, so the render-edge fade must not dissolve them into the sky (the fade's whole job is to hide
-// the traced world's END, and LOD terrain is what now stands there). Fog still applies: it is a real
-// medium between the eye and the hit. Set together with PAYLOAD_DIELECTRIC_THIN for LOD water.
+// Set by dh.rchit on a Distant Horizons rectangle hit. Those rectangles are the replacement far field
+// beyond the traced world, so the render-edge fade must not dissolve them into the sky (the fade's whole
+// job is to hide the traced world's END, and LOD terrain is what now stands there). Fog still applies: it
+// is a real medium between the eye and the hit. Set together with PAYLOAD_DIELECTRIC_THIN for LOD water.
 public static const uint PAYLOAD_LOD = 4096u;
 public static const uint PAYLOAD_EMISSION_SOURCE_SHIFT = 4u;
 public static const uint PAYLOAD_EMISSION_SOURCE_MASK = 7u;
@@ -611,10 +682,22 @@ public static const uint MATERIAL_MAX_LOD_MASK = 255u;
 
 // Per-section geometry record: packed buffer addresses + per-bucket triangle offsets
 // (gl_PrimitiveID restarts at 0 per geometry, so hit shaders re-add triBase[geometryIndex]).
+//
+// The wind lanes describe the ring the section's cutout vertices are rewritten into every frame: the slot
+// this frame's acceleration structure was built over and the slot the previous frame used. A cutout hit
+// reads the same triangle out of the previous slot to learn how far its corner moved, which is the only
+// terrain motion vector that is not zero. A section with no plant ring leaves the address at 0, and one
+// that is not swaying this frame (or last) leaves both slots at 0.
 public struct Section {
     public uint64_t primAddr;
     public uint64_t uvAddr;
     public uint triBase[4]; // fixed bucket order: solid/cutout/translucent/water
+    public uint64_t foliageVerts; // ring base of the cutout vertex positions; 0 = no split foliage BLAS
+    public uint64_t foliageIdx;
+    public uint foliageStride;   // bytes per ring slot
+    public uint foliageSlot;     // slot this frame's cutout geometry lives in; 0 = the meshed geometry
+    public uint foliagePrevSlot; // slot the previous frame's cutout geometry lived in; 0 = also meshed
+    public uint reserved;
 };
 
 // Entity geometry record: packed buffer addresses, motion, and per-geometry triangle bases. Entity BLAS
@@ -733,4 +816,20 @@ public float4 entityOverlayRgba(uint flags) {
 // decoded; mixing linearly instead leaves a hurt entity visibly lighter than the game draws it.
 public float3 applyEntityOverlay(float3 color709, float4 overlay) {
     return overlay.a >= 1.0 ? color709 : srgbToLinear(lerp(overlay.rgb, linearToSrgb(color709), overlay.a));
+}
+
+// PCG hash RNG. It lives here, with the data layout rather than with math.slang's shading math, because the
+// compute stages need a stream too and math.slang pulls in world_core, whose `pc` binding only the raygen
+// stages have.
+public uint pcg(inout uint s) {
+    s = s * 747796405u + 2891336453u;
+    uint w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+    return (w >> 22u) ^ w;
+}
+
+public float rndf(inout uint s) {
+    // Convert the high 24 bits, which are exactly representable as float. Converting all 32 bits first
+    // lets the top 128 uint values round to 2^32, incorrectly returning 1.0 and breaking `< probability`
+    // tests (most seriously the F == 1 total-internal-reflection branch).
+    return float(pcg(s) >> 8u) * (1.0 / 16777216.0);
 }

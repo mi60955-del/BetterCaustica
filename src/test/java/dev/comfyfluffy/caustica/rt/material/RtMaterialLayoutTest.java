@@ -42,15 +42,17 @@ final class RtMaterialLayoutTest {
 
     @Test
     void reflectedWorldPushConstantsIncludeLightBuffersFrameIndexAndMaterialScalars() {
-        // 11 uint64_t addresses (world/table/material, 6 light buffers, path queue), frameIndex, and the
-        // frame-constant scalars the material path reads: surface wetness, the parallax depth cap, the
-        // parallax layer budget, the packed material switches, the parallax style, and the puddle field's
-        // anchor/coverage vec4 (which brings the block to its final 128-byte size).
-        assertEquals(128, WorldPushConstantsData.BYTE_SIZE);
+        // 11 uint64_t addresses (world/table/material, 6 light buffers, path queue), frameIndex, the
+        // frame-constant scalars the material path reads (surface wetness, the parallax depth cap, the
+        // parallax layer budget, the packed material switches, the parallax style), the puddle field's
+        // anchor/coverage vec4, the indirect trace's counter buffer address, RTXDI's reservoir and
+        // neighbour-offset addresses plus the neighbour mask and sample budget. The payload is 160 bytes.
+        assertEquals(160, WorldPushConstantsData.BYTE_SIZE);
         ByteBuffer data = ByteBuffer.allocateDirect(WorldPushConstantsData.BYTE_SIZE)
                 .order(ByteOrder.nativeOrder());
         new WorldPushConstantsData(1L, 2L, 3L, 4L, 5L, 6L, 7L, 8L, 9L, 10L, 11L, 12, 0.25f, 0.5f, 13, 15,
-                1, new WorldPushConstantsData.Float4(16f, 17f, 0.75f, 0f)).write(data);
+                1, new WorldPushConstantsData.Float4(16f, 17f, 0.75f, 0f), 21L, 22L, 23L, 24, 25)
+                .write(data);
         assertEquals(4L, data.getLong(24));  // materialTableAddr
         assertEquals(5L, data.getLong(32));  // lightBufAddr
         assertEquals(9L, data.getLong(64));  // lightGridSpanAddr (last of the grid addresses)
@@ -66,6 +68,11 @@ final class RtMaterialLayoutTest {
         assertEquals(17f, data.getFloat(116));  // puddleParams.y (water anchor Z)
         assertEquals(0.75f, data.getFloat(120)); // puddleParams.z (puddle coverage)
         assertEquals(0f, data.getFloat(124));   // puddleParams.w (reserved)
+        assertEquals(21L, data.getLong(128));   // traceStatsAddr
+        assertEquals(22L, data.getLong(136));   // rtxdiReservoirAddr
+        assertEquals(23L, data.getLong(144));   // rtxdiNeighborOffsetAddr
+        assertEquals(24, data.getInt(152));     // rtxdiNeighborOffsetMask
+        assertEquals(25, data.getInt(156));     // rtxdiSamples
     }
 
     /**

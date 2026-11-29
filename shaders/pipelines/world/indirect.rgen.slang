@@ -37,19 +37,54 @@ import trace;
 import trace_ser;
 #endif
 import lighting;
+import nee_at;
 import sky;
 import volume;
+import itrp_volume;
 import bindings;
 
 // Perf switch: true by default, false when built with -DCAUSTICA_NO_VOLUME_PATH. That build compiles the
 // volumetric scatter out of this raygen entirely; it is traced instead of this one on frames where every
 // volumetric switch is off, because code that never executes still costs registers — 5 ms of the frame.
+#ifndef CAUSTICA_VOLUME_PATH
 #ifndef CAUSTICA_NO_VOLUME_PATH
 #define CAUSTICA_VOLUME_PATH true
 #else
 #define CAUSTICA_VOLUME_PATH false
 #endif
+#endif
 
+// Sample Clamp, copied from Cycles (film_clamp_light in kernel/film/light_passes.h). A contribution is
+// limited by the SUM of its channels, not per channel, so clamping can only scale a sample down and can
+// never shift its hue; the limit is three times the dial for the same reason. Bounce 0 is the path's
+// first shaded vertex — what Cycles calls the direct contribution — and every deeper vertex is indirect,
+// including the sky and the emission a deeper ray lands on. The dial is in pre-exposed image units (the
+// key level the display chain maps), so a zero dial or a zero pre-exposure disables the clamp outright.
+public float3 clampSample(float3 contribution, int bounce) {
+    float limit = bounce == 0 ? worldPush.sampling.x : worldPush.sampling.y;
+    if (limit <= 0.0) {
+        return contribution;
+    }
+    float cap = 3.0 * limit / max(worldPush.preExposure, 1.0e-6);
+    float sum = abs(contribution.r) + abs(contribution.g) + abs(contribution.b);
+    return sum > cap ? contribution * (cap / sum) : contribution;
+}
+
+// Filter Glossy, copied from Cycles (surface_shader_prepare_closures and bsdf_microfacet_blur). A path
+// whose rarest sampling decision so far had probability `minPdf` arrived here through a lobe that only
+// that fraction of paths takes, and the paths that did are exactly the ones whose continuation can hit a
+// tiny bright emitter and survive a long mean as a firefly. Widening every glossy lobe such a path meets
+// spreads that sample over the lobe's own support instead of one texel. `minPdf / dial` is Cycles'
+// blur_pdf and the alpha is its formula; the result is zero when the dial is off or the path has been
+// likely enough to keep the authored sharpness.
+public float filterGlossyAlpha(float minPdf) {
+    float dial = worldPush.sampling.z;
+    if (dial <= 0.0) {
+        return 0.0;
+    }
+    float blurPdf = minPdf / dial;
+    return blurPdf < 1.0 ? sqrt(1.0 - blurPdf) * 0.5 : 0.0;
+}
 
 // Atmospheric transmittance LUT (RtSkyLut), also bound to world.rmiss at the same binding: raygen reads it
 // to colour the NEE sun/moonlight, the miss shader reads it to tint the visible discs and stars.
@@ -62,9 +97,10 @@ import bindings;
 // accumulation. With spp == 1 the single sample is the first one, so the same terms flow through the
 // prefix and the sum is unchanged (up to floating-point association order).
 public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex, bool firstSample,
-                        out float3 prefixL, out bool prefixDone) {
+                        out float3 prefixL, out bool prefixDone, out uint shadowRays) {
     prefixL = float3(0.0, 0.0, 0.0);
     prefixDone = false;
+    shadowRays = 0u;
     float3 L = float3(0.0, 0.0, 0.0);
     float3 ro = seg.ro;
     float3 rd = seg.rd;
@@ -80,6 +116,12 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex, bool first
     // Russian roulette's hot switch: the flag is a kill switch, so the default frame keeps the
     // estimator and a diagnostic frame traces every path to the bounce cap.
     bool rrOn = (worldPush.flags & WORLD_FLAG_RR_DISABLED) == 0u;
+    // The rarest sampling decision the path has taken so far: Filter Glossy widens a glossy lobe when it
+    // is low. Delta lobes are measure-zero sampling events and leave it at infinity, which is what keeps
+    // an authored mirror a mirror on the far side of its reflection. Every update below is gated on the
+    // dial, so a frame with the filter off pays one compare per bounce and no lobe maths.
+    float minRayPdf = 3.402823e38;
+    bool filterGlossyOn = worldPush.sampling.z > 0.0;
     // RIS emitter NEE: direct lighting from block emitters is active when lights are published and the
     // candidate count is non-zero. Otherwise emitters contribute only when a path hits them.
     bool risOn = worldPush.risCandidates > 0u && worldPush.lightCount > 0u && pc.lightBufAddr != 0;
@@ -95,11 +137,9 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex, bool first
     // a dielectric it is whatever the parent was travelling through.
     MediumStack medium = seg.medium;
     bool waterWaves = (worldPush.flags & 16u) != 0u; // animated wave-normal perturbation
-    bool fogOn = (worldPush.flags & WORLD_FLAG_FOG) != 0u; // analytic height fog on this segment
-    bool shaftOn = (worldPush.flags & WORLD_FLAG_SHAFTS) != 0u; // clear-air sun shafts
+    bool fogOn = (worldPush.flags & WORLD_FLAG_FOG) != 0u; // air fog on this segment
     bool waterFogOn = (worldPush.flags & WORLD_FLAG_WATER_FOG) != 0u; // the body's own in-scatter
     bool edgeFadeOn = (worldPush.flags & WORLD_FLAG_EDGE_FADE) != 0u; // the render edge's dissolve
-    bool cloudOutScatterOn = (worldPush.flags & WORLD_FLAG_CLOUD_OUTSCATTER) != 0u; // deck in front of geometry
     // Set when the path crosses a dielectric interface: the air segment right behind the glass also
     // carries fog, which is what keeps aerial perspective alive when looking through panes. Consumed
     // by the next fog evaluation, and kept alive across a crossing's own (non-air) segment.
@@ -118,6 +158,16 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex, bool first
     // Opaque surfaces crossed, not raw hits: a path seen through glass spends its first hits on the
     // interface, and counting those would cut the first real surface behind it.
     int opaqueDepth = 0;
+#ifndef CAUSTICA_NO_RIS_PATH
+    // Tiered emitter sampling: budgets the candidate batch by `risShadedDepth` and stops resampling past
+    // RIS_MAX_SHADED_DEPTH. That counter counts the surfaces which reach the emitter-sampling block, so
+    // dielectric interfaces and particles (which `continue` earlier) never spend one of its levels.
+    bool risTiered = (worldPush.flags & WORLD_FLAG_RIS_TIERED) != 0u;
+    uint risShadedDepth = 0u;
+    // Simple temporal reuse replaces the spatial + two-layer merge with a merge against this pixel's own
+    // history only; see risTemporalSimple.
+    bool risSimpleTemporal = (worldPush.flags & WORLD_FLAG_RIS_SIMPLE_TEMPORAL) != 0u;
+#endif
     // The analytic diffuse sky term. A shading point's sky irradiance is known in closed form from this
     // frame's SH bake (sky_lut/irradiance.comp), so a diffuse continuation ray that reaches sky adds that
     // instead of the single radiance sample it used to carry — the ray still decides whether sky is visible
@@ -129,6 +179,21 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex, bool first
     // The bake is skipped in a dimension with no sky light, so its coefficients would be stale there.
     // Diagnostic A/B: forced false, so every diffuse continuation carries the traced sky sample instead.
     bool skyAnalyticOn = false;
+    // The vertex that traced the ray now arriving, carried across iterations so an emitter hit can be
+    // apportioned against the light sampling it competes with (see emitterHitMisWeight). `sampled` is the
+    // one field that is not a surface property: it records whether that vertex actually ran the emitter
+    // sampler, since a vertex that skipped it (tiered cap, no light buffer, RTXDI owning the primary) has
+    // nothing to apportion against and its successor must gather emission in full.
+    float3 prevVertexPos = float3(0.0);
+    float3 prevVertexN = float3(0.0);
+    float3 prevVertexV = float3(0.0);
+    float3 prevVertexDiffAlb = float3(0.0);
+    float3 prevVertexF0 = float3(0.0);
+    float prevVertexRough = 0.0;
+    float prevVertexPs = 0.0;
+    uint prevVertexCandidates = 0u;
+    float prevVertexLocalShare = 0.0;
+    bool prevVertexSampled = false;
     for (int bounce = seg.bounce; bounce <= maxBounces; bounce++) {
         // Radiance SBT records run any-hit only for true alpha cutout. Translucent/water go straight to
         // closest-hit for dielectric handling. Geometry is double-sided; the chit flips the normal.
@@ -165,23 +230,22 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex, bool first
             // integrates it before the path stops — otherwise the water past the streamed edge reads as
             // a black hole in the middle of the body.
             if (medium.current.water) {
-                if (CAUSTICA_VOLUME_PATH && shaftOn && firstSegment && firstSample) {
-                    float shaftShare;
-                    prefixL += throughput * shaftInScatter(ro, rd, 10000.0, pix, worldPush.waterShaft.x,
-                            medium.current.phaseG, true, shaftShare);
-                }
                 if (sharedMiss) prefixDone = true;
                 break;
             }
 
-            // Fog stands in front of the sky: integrate its in-scatter over the whole ray first, then
-            // attenuate the sky with the same transmittance, so ground fog occludes the horizon. The
-            // first segment only — deeper escapes are the marched tier's work.
+            // Fog stands in front of the sky: integrate the patchy band over the stretch the eye
+            // reaches, then attenuate the sky with the same transmittance, so a low band occludes the
+            // horizon. The uniform fog contributes nothing here — a ray that reaches the sky has no
+            // surface behind it to fog, and the atmosphere the miss shader returns already carries the
+            // aerial perspective.
             if (CAUSTICA_VOLUME_PATH && (firstSegment || fogAfterInterface) && fogOn) {
-                float3 fogT;
-                float3 fogL = fogSegmentInScatter(ro, rd, 10000.0, pix, false, fogT);
-                if (sharedMiss) prefixL += throughput * fogL; else L += throughput * fogL;
-                throughput *= fogT;
+                float3 fogT = throughput;
+                float3 fogL = float3(0.0);
+                itrpFogLayer(ro, rd, max(worldPush.edgeFade.z * 1.4, 64.0), fogT, fogL, seed);
+                if (sharedMiss) prefixL += clampSample(fogL, bounce);
+                else L += clampSample(fogL, bounce);
+                throughput = fogT;
                 fogAfterInterface = false;
             }
 
@@ -190,10 +254,10 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex, bool first
             // packed show-celestial flag decides whether this path segment may see the bright disc.
             if (skyIsDiffuse) {
                 float3 skyL = skyWeight * skyIrradiance(skyIrradianceLut, skyNormal);
-                if (sharedMiss) prefixL += skyL; else L += skyL;
+                if (sharedMiss) prefixL += clampSample(skyL, bounce); else L += clampSample(skyL, bounce);
             } else {
                 float3 skyL = throughput * payloadSky(); // escaped to sky
-                if (sharedMiss) prefixL += skyL; else L += skyL;
+                if (sharedMiss) prefixL += clampSample(skyL, bounce); else L += clampSample(skyL, bounce);
             }
             if (sharedMiss) prefixDone = true;
             break;
@@ -210,22 +274,15 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex, bool first
             throughput *= exp(-medium.current.extinction * payload.hitT);
         }
 
-        // The water column's own terms over the segment just travelled: the body's in-scatter and its
-        // shaft layer. Both ride the same one-probe-per-path budget as the fog — the indirect walk's
-        // FIRST segment only (the primary pass already covers the camera's own underwater stretch as a
-        // prefix), evaluated by the first sample into the shared prefix. Deeper segments — TIR chains
-        // between surface and deep water — ride the attenuation alone: their throughput is already
-        // eaten, and a probe per bounce cost a third of the frame for second-order radiance.
+        // The water column's own in-scatter over the segment just travelled. It rides the same
+        // one-probe-per-path budget as the fog — the indirect walk's FIRST segment only (the primary
+        // pass already covers the camera's own underwater stretch as a prefix), evaluated by the first
+        // sample into the shared prefix. Deeper segments ride the attenuation alone: their throughput
+        // is already eaten, and a probe per bounce cost a third of the frame for second-order radiance.
         if (CAUSTICA_VOLUME_PATH && medium.current.water && firstSegment && firstSample) {
             if (waterFogOn) {
-                prefixL += throughput * waterSegmentInScatter(ro, rd, payload.hitT, pix, medium.current);
-            }
-            if (shaftOn) {
-                // Seed-free (pix + frameIndex jitter over a segment every sample shares), so the first
-                // sample evaluates it into the prefix and the later samples skip it.
-                float shaftShare;
-                prefixL += throughput * shaftInScatter(ro, rd, payload.hitT, pix, worldPush.waterShaft.x,
-                        medium.current.phaseG, true, shaftShare);
+                prefixL += clampSample(
+                        throughput * waterSegmentInScatter(ro, rd, payload.hitT, pix, medium.current), bounce);
             }
         }
 
@@ -245,46 +302,45 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex, bool first
         // outcome of that sample's own Fresnel choice, so every sample evaluates its own.
         bool airProbeSite = (firstSegment && firstSample) || fogAfterInterface;
         if (CAUSTICA_VOLUME_PATH && firstAirSegment && fogOn && segmentIsAir) {
-            float3 fogT;
             if (airProbeSite) {
                 // The in-scatter accumulates along the segment, so it is added at the throughput the segment
                 // STARTED with; the attenuation below then applies to whatever lies behind it.
-                float3 fogL = throughput * fogSegmentInScatter(ro, rd, payload.hitT, pix, true, fogT);
-                if (fogAfterInterface) L += fogL; else prefixL += fogL;
+                float3 fogT = throughput;
+                float3 fogL = float3(0.0);
+                itrpTransportMedium(ro, rd, payload.hitT, fogT, fogL, seed);
+                itrpFogLayer(ro, rd, payload.hitT, fogT, fogL, seed);
+                if (fogAfterInterface) L += clampSample(fogL, bounce);
+                else prefixL += clampSample(fogL, bounce);
+                throughput = fogT;
                 fogAfterInterface = false;
             } else {
-                // A resample of the shared bounce-0 segment. Its in-scatter is already in the prefix, but
-                // this sample's own continuation still looks through the same air, so it pays the air's
-                // transmittance. The closed form is the quantity the analytic tier's in-scatter uses; the
-                // marched tier's own fogT (noise modulation included) only exists where the field is
-                // actually walked, i.e. on the probe site above.
-                fogT = airTransmittance(ro, rd, payload.hitT);
-            }
-            throughput *= fogT;
-        }
-        // The cloud deck stands in front of this surface: add the sheet's scattered radiance once per
-        // shared segment, then attenuate everything behind it by the same Beer-Lambert transmittance
-        // every sample carries. sky.rmiss owns the rays that escape instead, so the two never overlap.
-        // Only an air segment reads the air's cloud layer; a path inside water or glass has its own
-        // medium and would double-count the stretch.
-        if (CAUSTICA_VOLUME_PATH && cloudOutScatterOn && segmentIsAir) {
-            float cloudSegT;
-            float3 cloudSegL = cloudSegmentOutScatter(worldPush, ro, rd, skyState(worldPush),
-                    payload.hitT, cloudSegT);
-            if (cloudSegT < 1.0) {
-                if (airProbeSite) {
-                    if (firstSegment) prefixL += throughput * cloudSegL;
-                    else L += throughput * cloudSegL;
-                }
-                throughput *= cloudSegT;
+                // A resample of the shared bounce-0 segment. Its in-scatter is already in the prefix,
+                // but this sample's own continuation still looks through the same air, so it pays the
+                // fog's transmittance. The patchy band's transmittance only exists where its march
+                // runs, which is the probe site above; the uniform fog's closed form is what a
+                // resample can afford.
+                throughput *= itrpFogTransmittance(ro, rd, payload.hitT);
             }
         }
-        if (CAUSTICA_VOLUME_PATH && airProbeSite && shaftOn && segmentIsAir) {
-            float shaftShare;
-            float3 shaftL = throughput * shaftInScatter(ro, rd, payload.hitT, pix,
-                    worldPush.shaft.x, worldPush.shaft.y, false, shaftShare);
-            if (fogAfterInterface) L += shaftL; else prefixL += shaftL;
-            fogAfterInterface = false;
+
+        // Rain's aerial perspective over the same stretch, from its own medium: it exists whether or
+        // not the fog dial is up, so it is a second blend rather than a gain on the first, and the one
+        // rule it shares with the fog is the sharing rule — the bounce-0 segment is one ray, so its
+        // in-scatter is evaluated by the first sample into the prefix and a resample pays only the
+        // transmittance. A segment right behind a pane keeps its own evaluation for the same reason
+        // the fog's does.
+        if (CAUSTICA_VOLUME_PATH && firstAirSegment && segmentIsAir
+                && (worldPush.flags & WORLD_FLAG_RAIN_FOG) != 0u) {
+            if (airProbeSite) {
+                float3 rainT = throughput;
+                float3 rainL = float3(0.0);
+                itrpRainFog(rd, payload.hitT, rainT, rainL);
+                if (firstSegment) prefixL += clampSample(rainL, bounce);
+                else L += clampSample(rainL, bounce);
+                throughput = rainT;
+            } else {
+                throughput *= 1.0 - rainFogCoverage(payload.hitT);
+            }
         }
 
         // The render edge's fade. Not a medium: this segment's coverage is the fraction of it that has
@@ -303,7 +359,8 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex, bool first
                 // carries no per-sample state; deeper segments each own their ray and add their own.
                 if (!firstSegment || firstSample) {
                     float3 fill = throughput * coverage * edgeFadeSky(rd);
-                    if (firstSegment) prefixL += fill; else L += fill;
+                    if (firstSegment) prefixL += clampSample(fill, bounce);
+                    else L += clampSample(fill, bounce);
                 }
                 throughput *= 1.0 - coverage;
             }
@@ -320,9 +377,9 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex, bool first
         if (payloadGlintOverlay()) {
             float3 overlay = throughput * payloadOverlay();
             if (firstSegment) {
-                if (firstSample) prefixL += overlay;
+                if (firstSample) prefixL += clampSample(overlay, bounce);
             } else {
-                L += overlay;
+                L += clampSample(overlay, bounce);
             }
         }
         uint material = payloadMaterial();
@@ -354,19 +411,32 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex, bool first
             // emitter the previous vertex already sampled must not be gathered twice.
             float emission = payloadEmission();
             bool gateEmitter = risOn && payloadEmitterInList();
-            if (emission > 0.0 && (!gateEmitter || showCelestial)) {
+            float emitterWeight = 1.0;
+            if (gateEmitter) {
+                emitterWeight = prevVertexSampled
+                        ? emitterHitMisWeight(pix, hitPos, prevVertexPos, prevVertexN, prevVertexV,
+                                              prevVertexDiffAlb, prevVertexF0, prevVertexRough,
+                                              prevVertexPs, prevVertexCandidates, prevVertexLocalShare)
+                        : (showCelestial ? 1.0 : 0.0);
+            }
+            if (emission > 0.0 && emitterWeight > 0.0) {
                 // Seed-free at the first vertex (payload + segment state only), so the first sample
                 // routes it into the prefix and the later samples skip it. Deeper dielectric vertices
                 // diverge per sample — showCelestial changes after the first lobe choice — and keep
                 // the ordinary accumulation.
                 if (firstSegment) {
                     if (firstSample) {
-                        prefixL += throughput * float3(payload.f0) * emission;
+                        prefixL += clampSample(throughput * float3(payload.f0) * emission * emitterWeight,
+                                bounce);
                     }
                 } else {
-                    L += throughput * float3(payload.f0) * emission;
+                    L += clampSample(throughput * float3(payload.f0) * emission * emitterWeight, bounce);
                 }
             }
+            // This interface continues the path below, but its Fresnel lobe is a delta and its own RIS
+            // block is never reached; the next iteration's emitter hit must not inherit the surface that
+            // traced into this pane.
+            prevVertexSampled = false;
 
             // At the path cap the continuation cannot be traced, so the Fresnel choice, medium update and
             // roulette step below would all be discarded.
@@ -375,14 +445,13 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex, bool first
             }
 
             // Ripple the (near-flat) surface normal before any Fresnel/guide use → glints, broken
-            // reflections, wobbling refraction. The wave domain is world-stable: rebased hit XZ plus the
-            // pushed anchor (terrain origin mod 4096) survives the per-move terrain rebase.
+            // reflections, wobbling refraction. The field is world-locked: the pushed per-band phases turn
+            // the rebased hit position back into it, so neither a terrain rebase nor a world wrap moves a
+            // crest.
             float3 geometricNormal = n; // unrippled; ray origins offset along this
             if (isWater && waterWaves) {
-                float3 waterPos = float3(hitPos.xz + worldPush.waterAnchor.xy, hitPos.y);
-                float waterFootprint = rayConeWidth / max(abs(dot(-rd, geometricNormal)), 0.2);
-                n = applyWaterWaves(geometricNormal, waterPos, rd,
-                                    worldPush.waterParams.w, waterFootprint);
+                float waterFootprint = waterProjectedFootprint(rayConeWidth, rd, geometricNormal);
+                n = applyWaterWaves(geometricNormal, hitPos, rd, waterFootprint);
             }
 
             // The medium this face opens into, and the one it returns to on the way out — which is what
@@ -410,6 +479,12 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex, bool first
             float transmitBias = isWater ? SURF_BIAS : INSET_TRANSMIT_BIAS;
 
             bool chooseReflection = rndf(seed) < F;
+            // The Fresnel choice is this segment's sampling decision too: a reflection off a face that
+            // only mirrors a few percent of the light is exactly the rare branch that ends up as a
+            // firefly when its continuation hits something bright, so it counts toward Filter Glossy.
+            if (filterGlossyOn) {
+                minRayPdf = min(minRayPdf, chooseReflection ? F : 1.0 - F);
+            }
             if (chooseReflection) {
                 rd = isWater && waterWaves
                         ? waterReflectedDir(rd, n, geometricNormal) : reflect(rd, n);
@@ -451,7 +526,7 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex, bool first
             float particleEmission = payloadEmission();
             bool selfLit = particleEmission > 0.0;
             if (selfLit) {
-                L += throughput * albedo * particleEmission;
+                L += clampSample(throughput * albedo * particleEmission, bounce);
             }
 
             float3 lightDir = celestialLight.dir;
@@ -466,14 +541,18 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex, bool first
             float ndl = abs(signedNdl);
             if (!selfLit && ndl > 0.0 && lightHalfAngle > 0.0) {
                 float3 shadowOrigin = hitPos + (signedNdl >= 0.0 ? n : -n) * SURF_BIAS;
+                shadowRays++;
                 float3 vis = visibility(shadowOrigin, lightDir, 10000.0).transmittance;
                 // The same cloud shadow the terrain NEE reads: a clouded sun must not light the
                 // billboards it no longer reaches. A fully occluded geometry shadow stays zero.
                 if (max(vis.r, max(vis.g, vis.b)) > 0.0) {
-                    vis *= cloudShadowTransmittance(shadowOrigin, lightDir);
+                    if ((worldPush.flags & WORLD_FLAG_CLOUD_SHADOW) != 0u) {
+                        vis *= itrpCloudShadow(worldPush, shadowOrigin, lightDir);
+                    }
                 }
                 if (max(vis.r, max(vis.g, vis.b)) > 0.0) {
-                    L += throughput * albedo * INV_PI * celestialLight.illuminance * ndl * vis;
+                    L += clampSample(throughput * albedo * INV_PI * celestialLight.illuminance * ndl * vis,
+                            bounce);
                 }
             }
 
@@ -483,10 +562,17 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex, bool first
 #ifndef CAUSTICA_NO_RIS_PATH
             if (!selfLit && risOn) {
                 float3 v = -rd;
-                Reservoir r = risInitial(hitPos, n, v, rd, albedo, float3(0.0, 0.0, 0.0), 1.0,
-                                         true, 0.0, seed, proposalSeed);
-                L += throughput * shadeReservoir(r, hitPos, n, v, rd, albedo, float3(0.0, 0.0, 0.0), 1.0,
-                                                 true, 0.0, 0);
+                // Particles only ever appear at bounce 0, so their shading-point index is always 0.
+                uint particleCandidates = 0u;
+                float particleShare = 0.0;
+                ReservoirPair r = risInitial(pix, hitPos, n, v, rd, albedo,
+                                             float3(0.0, 0.0, 0.0), 1.0,
+                                             true, 0.0, 0u, risTiered, seed, proposalSeed,
+                                             particleCandidates, particleShare);
+                ShadedReservoir shaded = shadeReservoirPair(r, pix, hitPos, n, v, rd, albedo,
+                        float3(0.0, 0.0, 0.0), 1.0, true, 0.0, 0, particleCandidates, particleShare, 0.0);
+                shadowRays += shaded.shadowRays;
+                L += clampSample(throughput * shaded.radiance, bounce);
             }
 #endif
 
@@ -496,8 +582,14 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex, bool first
             throughput *= albedo;
             ro = hitPos + n * SURF_BIAS;
             rd = cosineDir(n, seed);
+            if (filterGlossyOn) {
+                minRayPdf = min(minRayPdf, max(0.0, dot(n, rd)) * INV_PI);
+            }
             rayConeSpread = max(rayConeSpread, RAY_CONE_DIFFUSE_SPREAD);
             showCelestial = false; // diffuse receiver: direct sun/moon was handled by NEE above
+            // The billboard hands the next ray to a cosine lobe it sampled itself; emitters arriving that
+            // way are not candidates of a light sampler at this vertex, so they gather in full.
+            prevVertexSampled = false;
             continue;
         }
 
@@ -515,8 +607,21 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex, bool first
         // reflection sharp instead of accumulating it as a glossy lobe.
         bool exactSpecular = isDeltaAlpha(rough);
         rough = exactSpecular ? 0.0 : rough;
+        // Filter Glossy widens this vertex's glossy lobe when the path arrived by an unlikely decision.
+        // It runs before every consumer of `rough` below — the sun NEE, the emitter RIS and the
+        // continuation lobe — so one widened alpha drives all three, and a delta surface keeps its
+        // authored sharpness because a mirror is not what a widened lobe is meant to approximate.
+        if (filterGlossyOn && !exactSpecular) {
+            rough = max(rough, filterGlossyAlpha(minRayPdf));
+        }
         float3 diffAlb = albedo * (1.0 - metal);
         float3 F0 = payload.f0;
+        // Probability this vertex's continuation takes the specular lobe. Both the emitter MIS weights and
+        // the lobe split below read it, so it is computed once: the balance heuristic has to mix the two
+        // lobe densities with exactly the weights the sampling used.
+        float ps = exactSpecular && luminance(diffAlb) <= 1.0e-6
+                ? 1.0
+                : clamp(luminance(F0) / (luminance(F0) + luminance(diffAlb) + 1.0e-4), 0.1, 0.9);
 
         // Emissive surfaces (lava, glowstone, torches, ...) add radiance directly, colored by albedo.
         // RIS emitter NEE: the direct-hit emission term is gated only for emitters RIS actually samples
@@ -528,12 +633,21 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex, bool first
         // Emission is already the full HDR luminance (look-package baseline or absolute cd/m² override
         // multiplier baked in Java at material-compile time — see MaterialHeader.features packing).
         float emission = payloadEmission();
-        // One gate drives both the RIS call below and the direct-hit emission suppression here. They must
-        // agree: gateEmitter exists only because RIS already accounted for this emitter, so a bounce where
-        // RIS is skipped must also gather emission directly or that light is lost outright.
+        // One gate drives both the RIS call below and the direct-hit emission here. Emitters RIS does not
+        // sample (sparse or sub-threshold footprints, entities) are never candidates, so they always
+        // gather; a sampled one is split with light sampling by the balance weight, which is why the
+        // lobe the ray arrived on no longer decides on its own.
         bool gateEmitter = risOn && payloadEmitterInList();
-        if (emission > 0.0 && (!gateEmitter || showCelestial)) {
-            L += throughput * albedo * emission;
+        float emitterWeight = 1.0;
+        if (gateEmitter) {
+            emitterWeight = prevVertexSampled
+                    ? emitterHitMisWeight(pix, hitPos, prevVertexPos, prevVertexN, prevVertexV,
+                                          prevVertexDiffAlb, prevVertexF0, prevVertexRough, prevVertexPs,
+                                          prevVertexCandidates, prevVertexLocalShare)
+                    : (showCelestial ? 1.0 : 0.0);
+        }
+        if (emission > 0.0 && emitterWeight > 0.0) {
+            L += clampSample(throughput * albedo * emission * emitterWeight, bounce);
         }
 
         // NEE: direct light from the dominant celestial body (sun by day, moon by night) — Lambert
@@ -554,13 +668,16 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex, bool first
         }
         float ndl = max(0.0, dot(n, lightDir));
         if (ndl > 0.0 && hasCelestial) {
+            shadowRays++;
             VisibilityResult shadow = visibility(p, lightDir, 10000.0);
             float3 vis = shadow.transmittance;
-            // Cloud shadow: the coverage field projected along the (jittered) sun leg onto the
-            // cloud plane. The NEE, fog and shaft sun legs read the same field. A geometry shadow
-            // that is already fully opaque stays zero, so it does not pay for a cloud sample.
+            // Cloud shadow: the deck's own coverage projected along the (jittered) sun leg. The NEE
+            // and the fog's sun legs read the same field. A geometry shadow that is already fully
+            // opaque stays zero, so it does not pay for a cloud sample.
             if (max(vis.r, max(vis.g, vis.b)) > 0.0) {
-                vis *= cloudShadowTransmittance(p, lightDir);
+                if ((worldPush.flags & WORLD_FLAG_CLOUD_SHADOW) != 0u) {
+                    vis *= itrpCloudShadow(worldPush, p, lightDir);
+                }
             }
             // Underwater receiver whose shadow ray crossed a water surface: scale the direct light by
             // the wave-refraction caustic at the exit point. Focusing scales the incident irradiance,
@@ -578,7 +695,7 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex, bool first
                 float G = ggxG1(ndv, rough) * ggxG1(ndl, rough); // separable Smith masking
                 float3 F = fresnelSchlick(vdh, F0);
                 brdf += (D * G) * F / (4.0 * ndv * ndl); // Cook–Torrance specular
-                L += throughput * brdf * celestialLight.illuminance * ndl * vis;
+                L += clampSample(throughput * brdf * celestialLight.illuminance * ndl * vis, bounce);
             }
         }
 
@@ -592,23 +709,120 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex, bool first
         // segment, and spp > 1 runs several. Merging twice would fold the same history into the weight sum
         // twice and let the later write overwrite the reservoir the earlier shade used, so the merge is
         // pinned to sampleIndex 0 — the first vertex of the first sample of the primary-terminal segment.
+        //
+        // The three fields below leave this block for the emitter MIS weights of the next vertex's hit:
+        // the candidate budget and the local/global mixture share describe the light sampling those
+        // weights balance against, and `emitterSampled` says whether that sampling happened at all.
+        bool emitterSampled = false;
+        uint emitterCandidates = 0u;
+        float emitterLocalShare = 0.0;
 #ifndef CAUSTICA_NO_RIS_PATH
-        if (risOn) {
+        // Tiered mode also drops the block entirely past RIS_MAX_SHADED_DEPTH: the deeper vertex keeps
+        // gathering emitters only when a continuation ray lands on one, which is the same trade the sun
+        // NEE's depth gate makes. While RTXDI owns the visible surface's direct light, the bounce-0 vertex
+        // skips this block: both estimators would otherwise add the same emitters, and only the deeper
+        // vertices, which RTXDI does not see, keep sampling them here.
+        bool risActive = risOn && (!risTiered || risShadedDepth <= RIS_MAX_SHADED_DEPTH)
+                && !(hitDepth == 0 && (worldPush.flags & WORLD_FLAG_RTXDI_DI) != 0u);
+        if (risActive) {
             float activeSss = hitDepth <= MAX_SSS_INDIRECT_DEPTH ? sss : 0.0;
-            Reservoir r = risInitial(hitPos, n, v, rd, diffAlb, F0, rough, false, activeSss,
-                                     seed, proposalSeed);
-            if (hitDepth == 0 && sampleIndex == 0u) {
-                // Spatial first, temporal second: risTemporal owns the write-back, and the reservoir it
-                // hands to next frame has to contain both reuse stages.
-                r = risSpatial(r, pix, gDepth[pix], hitPos, n, v, rd, diffAlb, F0, rough, activeSss,
-                               seed);
-                r = risTemporal(r, pix, gDepth[pix], hitPos, n, v, rd, diffAlb, F0, rough, activeSss,
-                                seed);
+            ReservoirPair r = risInitial(pix, hitPos, n, v, rd, diffAlb, F0, rough, false, activeSss,
+                                         risShadedDepth, risTiered, seed, proposalSeed,
+                                         emitterCandidates, emitterLocalShare);
+            emitterSampled = true;
+            // Only the pinned vertex owns this pixel's history: it is the one whose merge wrote it, and it
+            // is the only call allowed to drop a layer afterwards.
+            bool ownsWriteBack = hitDepth == 0 && sampleIndex == 0u;
+            if (ownsWriteBack) {
+                if (risSimpleTemporal) {
+                    // Simple mode touches nothing but this pixel's own reprojected footprint: no spatial
+                    // borrow from neighbours and no second history layer.
+                    r = risTemporalSimple(r, pix, gDepth[pix], hitPos, n, v, rd, diffAlb, F0, rough,
+                                          activeSss);
+                } else {
+                    // Spatial first, temporal second: risTemporal owns the write-back, and the reservoir it
+                    // hands to next frame has to contain both reuse stages.
+                    r = risSpatial(r, pix, hitPos, n, v, rd, diffAlb, F0, rough, activeSss, seed);
+                    r = risTemporal(r, pix, gDepth[pix], hitPos, n, v, rd, diffAlb, F0, rough, activeSss,
+                                    seed);
+                }
             }
-            L += throughput * shadeReservoir(r, hitPos, n, v, rd, diffAlb, F0, rough, false,
-                                             activeSss, hitDepth);
+            ShadedReservoir shaded = shadeReservoirPair(r, pix, hitPos, n, v, rd, diffAlb, F0, rough, false,
+                                                        activeSss, hitDepth, emitterCandidates,
+                                                        emitterLocalShare, ps);
+            shadowRays += shaded.shadowRays;
+            // NEE-AT feedback: what the distributions should be biased toward is measured, not guessed, so
+            // the pixel's own bounce-0 vertex records which emitter it just shaded and how much that emitter
+            // contributed. Only the vertex that owns this pixel's history may write it — the same rule the
+            // reservoir write-back follows, and for the same reason: any other vertex describes a different
+            // surface, and its winner says nothing about this pixel's light. An occluded survivor carries
+            // zero radiance and so contributes zero weight, leaving its entry untouched.
+            if (ownsWriteBack && (worldPush.flags & WORLD_FLAG_NEE_AT) != 0u) {
+                neeAtAccumulateFeedback(neeAtLoadState(worldPush.neeAtStateAddress), pix,
+                        r.primary.lightIndex, luminance(throughput * shaded.radiance), true);
+            }
+            if (ownsWriteBack) {
+                // An occluded survivor must not keep its accumulated confidence: without this the sample
+                // returns through the temporal merge on every later frame and the pixel keeps paying for
+                // the second ray to rediscover that it is hidden.
+                if ((shaded.occluded & 1u) != 0u) {
+                    clearStoredReservoir(0, pix, gDepth[pix]);
+                }
+                if ((shaded.occluded & 2u) != 0u) {
+                    clearStoredReservoir(1, pix, gDepth[pix]);
+                }
+                if (pc.traceStatsAddr != 0ull) {
+                    if (shaded.primaryTested) {
+                        traceStatAdd(TRACE_STAT_PRIMARY_TESTED, 1u);
+                    }
+                    if (shaded.primaryFailed) {
+                        traceStatAdd(TRACE_STAT_PRIMARY_FAILED, 1u);
+                    }
+                    if (shaded.backupRescued) {
+                        traceStatAdd(TRACE_STAT_BACKUP_RESCUED, 1u);
+                    }
+                }
+                // Adaptive SPP: the pixel's reservoir verdict is the only free quality signal available
+                // after the shadow rays are already paid for, so a pixel whose primary was fully occluded
+                // climbs one sample per frame and a recovering pixel drops one. The base spp is the floor
+                // and adaptiveSppMax the ceiling; the map is read next frame, so the cost of a bad pixel
+                // is paid once before it buys more samples.
+                if (worldPush.sppMapAddr != 0ull) {
+                    uint2 mapSize;
+                    gDepth.GetDimensions(mapSize.x, mapSize.y);
+                    uint2 mapPix = uint2(pix);
+                    DevicePtr<uint> sppMap = DevicePtr<uint>(worldPush.sppMapAddr);
+                    uint mapIndex = mapPix.y * mapSize.x + mapPix.x;
+                    uint base = max(worldPush.spp, 1u);
+                    uint cap = max(worldPush.adaptiveSppMax, base);
+                    uint target = sppMap[mapIndex];
+                    if (shaded.primaryFailed) {
+                        target = min(target + 1u, cap);
+                    } else if (target > base) {
+                        target -= 1u;
+                    }
+                    sppMap[mapIndex] = target;
+                }
+            }
+            L += clampSample(throughput * shaded.radiance, bounce);
         }
+        risShadedDepth++;
 #endif
+
+        // Stash this vertex for the next iteration: it is the one that traces the next ray, so its BRDF
+        // parameters and its candidate budget are what the emitter MIS weight at that ray's hit balances
+        // against. The assignment sits outside the RIS guard and before every `continue` so a vertex that
+        // skipped light sampling clears the flag instead of inheriting a stale one.
+        prevVertexSampled = emitterSampled;
+        prevVertexPos = hitPos;
+        prevVertexN = n;
+        prevVertexV = v;
+        prevVertexDiffAlb = diffAlb;
+        prevVertexF0 = F0;
+        prevVertexRough = rough;
+        prevVertexPs = ps;
+        prevVertexCandidates = emitterCandidates;
+        prevVertexLocalShare = emitterLocalShare;
 
         // Thin-surface SSS transmission. Light entering from the back face scatters through toward the
         // viewer via a forward-biased HG phase (leaves/grass backlit by the sun glow when you look
@@ -618,6 +832,7 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex, bool first
         if (sss > 0.0 && hasCelestial && hitDepth <= MAX_SSS_INDIRECT_DEPTH) {
             float backNdl = max(0.0, dot(-n, lightDir));
             if (backNdl > 0.0) {
+                shadowRays++;
                 VisibilityResult shadowBack = visibility(hitPos - n * SURF_BIAS, lightDir, 10000.0);
                 float3 visB = shadowBack.transmittance;
                 // Same caustic as the front-face NEE — underwater kelp/seagrass transmission should
@@ -628,7 +843,8 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex, bool first
                 }
                 if (max(visB.r, max(visB.g, visB.b)) > 0.0) {
                     float cosT = dot(lightDir, rd);
-                    L += throughput * diffAlb * sss * SSS_STRENGTH * hg(cosT, SSS_G) * backNdl * celestialLight.illuminance * visB;
+                    L += clampSample(throughput * diffAlb * sss * SSS_STRENGTH * hg(cosT, SSS_G) * backNdl
+                            * celestialLight.illuminance * visB, bounce);
                 }
             }
         }
@@ -644,7 +860,7 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex, bool first
             float probeConfidence;
             float3 probeRadiance = sampleProbeRadiance(p, n, probeConfidence);
             if (probeConfidence > 0.02) {
-                L += throughput * diffAlb * probeRadiance;
+                L += clampSample(throughput * diffAlb * probeRadiance, bounce);
                 break;
             }
         }
@@ -657,10 +873,8 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex, bool first
         }
 
         // Indirect continuation: importance-sample the diffuse OR the GGX specular lobe, chosen by their
-        // relative reflectance.
-        float ps = exactSpecular && luminance(diffAlb) <= 1.0e-6
-                       ? 1.0
-                       : clamp(luminance(F0) / (luminance(F0) + luminance(diffAlb) + 1.0e-4), 0.1, 0.9);
+        // relative reflectance. The split probability is computed further up, with the surface's BRDF
+        // parameters, because the emitter MIS weights need the same number.
         if (rndf(seed) < ps) {
             float3 l;
             if (exactSpecular) {
@@ -678,6 +892,13 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex, bool first
                 // VNDF + separable Smith ⇒ weight = F · G2/G1(v) = F · G1(l); divide by the lobe pdf ps.
                 float3 F = fresnelSchlick(max(0.0, dot(v, h)), F0);
                 throughput *= F * ggxG1(ndl2, rough) / ps;
+                // The density of the direction just sampled: the VNDF pdf times the lobe's own selection
+                // probability, which is the probability Filter Glossy gates the next vertex on.
+                if (filterGlossyOn) {
+                    float ndv2 = max(1.0e-4, dot(n, v));
+                    minRayPdf = min(minRayPdf, ps * ggxD(max(0.0, dot(n, h)), rough)
+                            * ggxG1(ndv2, rough) / (4.0 * ndv2));
+                }
                 rayConeSpread = max(rayConeSpread, rough * RAY_CONE_GLOSSY_SPREAD_SCALE);
             }
             ro = p;
@@ -687,6 +908,9 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex, bool first
             throughput *= diffAlb / (1.0 - ps);
             ro = p;
             rd = cosineDir(n, seed);
+            if (filterGlossyOn) {
+                minRayPdf = min(minRayPdf, (1.0 - ps) * max(0.0, dot(n, rd)) * INV_PI);
+            }
             rayConeSpread = max(rayConeSpread, RAY_CONE_DIFFUSE_SPREAD);
             showCelestial = false; // diffuse lobe: disc covered by NEE, hide it (anti-firefly)
             // Snapshot T*diffAlb/pi — the whole coefficient of this vertex's exact diffuse-lobe sky
@@ -710,8 +934,7 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex, bool first
     return L;
 }
 
-[shader("raygeneration")]
-void main() {
+void traceIndirectPixel() {
     worldPush = ConstPtr<WorldPush>(pc.worldPushAddr)[0];
     // Derive this dispatch's directional light once. The same transmittance LUT drives terrain lighting
     // and the visible sun/moon, keeping atmospheric tint consistent across both consumers.
@@ -737,6 +960,14 @@ void main() {
     bool indirectSubsampled = subsample >= 2u;
     int2 pix = int2(dispatchIndex);
     uint spp = max(worldPush.spp, 1u);
+    if (worldPush.sppMapAddr != 0ull) {
+        // The map was written by this pixel's own write-back vertex last frame; zero means it has no
+        // target yet, which leaves the base count. adaptiveSppMax is the same cap the write-back uses.
+        DevicePtr<uint> sppMap = DevicePtr<uint>(worldPush.sppMapAddr);
+        uint mapped = sppMap[dispatchIndex.y * dimensions.x + dispatchIndex.x];
+        spp = clamp(mapped, spp, max(worldPush.adaptiveSppMax, spp));
+    }
+    uint pixelShadowRays = 0u;
     uint pixelIndex = dispatchIndex.y * dimensions.x + dispatchIndex.x;
     ConstPtr<PackedPathSegment> queue = ConstPtr<PackedPathSegment>(pc.pathQueueAddr);
     float3 frameRadiance = float3(0.0, 0.0, 0.0);
@@ -758,8 +989,10 @@ void main() {
         for (uint s = 0u; s < spp; ++s) {
             float3 prefixL;
             bool prefixDone;
+            uint sampleShadowRays;
             frameRadiance += tracePath(segment, uint2(pix), s + leaf * spp, s == 0u,
-                                       prefixL, prefixDone);
+                                       prefixL, prefixDone, sampleShadowRays);
+            pixelShadowRays += sampleShadowRays;
             sharedRadiance += prefixL;
             if (prefixDone) {
                 // The segment's first ray missed: the remaining samples would re-trace the same ray
@@ -773,6 +1006,8 @@ void main() {
         }
         recordIndex = packed.nextRecord;
     }
+    traceStatAdd(TRACE_STAT_SHADOW_RAYS, pixelShadowRays);
+    traceStatAdd(TRACE_STAT_PIXELS, 1u);
     // Pre-exposure is applied here and nowhere else: the entire path-traced result above is in absolute
     // scene units, and only the fp16 store is normalized.
     //
@@ -795,3 +1030,12 @@ void main() {
     }
     outImage[pix] = float4(clamp(stored, float3(0.0), float3(HALF_MAX)), 1.0);
 }
+
+// The fused build (monolithic.rgen.slang) includes this file and supplies one raygen that runs pass A
+// and then this path loop, so this dispatch's entry point exists only in the two-pass build.
+#ifndef CAUSTICA_MONOLITHIC_TRACE
+[shader("raygeneration")]
+void main() {
+    traceIndirectPixel();
+}
+#endif
