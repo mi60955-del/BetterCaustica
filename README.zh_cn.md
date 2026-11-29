@@ -38,6 +38,7 @@ BetterCaustica 是 [ComfyFluffy](https://github.com/ComfyFluffy) 的
 - 游戏内光线追踪开关（默认 F9）
 - 累积静帧渲染（默认 F10）：把正在查看的若干帧平均成一张 PNG，游戏继续运行，推荐关闭 DLSS 降噪使用
 - 间接光的辐照度缓存与间接光降采样，两者默认关闭
+- 把光追通道的世界矩阵转交给 Xaero 小地图的路径点标记
 
 光线追踪核心、DLSS 支持与 ACES HDR 管线来自上游。
 
@@ -150,3 +151,6 @@ Caustica 的项目自有源代码与文档采用 GNU Lesser General Public Licen
 - [x] ReSTIR 发光体重采样
 - [ ] ReSTIR 时序蓄水池复用（已实现且可开关；目前测得的噪声高于每帧重新采样，
       价值尚未证实）
+- [x] 可见表面的 RTXDI 直接光（本分支；通过 `rtxdi.enabled` 手动开启，初始 + 时序 +
+      空间三级 ReSTIR DI 来自 NVIDIA 随项目引入的 RTXDI 着色器库；`rtxdi.samples`
+      设置每像素的发光体候选数，取自内置采样器用的同一个光源网格）
