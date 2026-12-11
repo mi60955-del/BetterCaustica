@@ -346,11 +346,20 @@ public final class CausticaSettings {
             () -> CausticaConfig.Rt.Volume.EDGE_FADE_ENABLED.value();
     private static final Supplier<Boolean> CLOUD_ON =
             () -> CausticaConfig.Rt.Volume.CLOUD_MODE.value() > CausticaConfig.Rt.Volume.CLOUD_OFF;
+    // The deck's own dials: the flat sheet reads the altitude, coverage and scale beside them, but a
+    // medium's thickness, density, light gains and step budget mean nothing to a solid plane.
+    private static final Supplier<Boolean> CLOUD_MARCHED =
+            () -> CausticaConfig.Rt.Volume.CLOUD_MODE.value() == CausticaConfig.Rt.Volume.CLOUD_MARCHED;
+    // The flat box layer has its own pace: its grid slides with the wind instead of re-rolling in place.
+    private static final Supplier<Boolean> CLOUD_FLAT =
+            () -> CausticaConfig.Rt.Volume.CLOUD_MODE.value() == CausticaConfig.Rt.Volume.CLOUD_FLAT;
     // Rain streaks: the weather's own switch, whose dials only mean anything while it is up.
     private static final Supplier<Boolean> RAIN_STREAKS = () -> CausticaConfig.Rt.Sky.RAIN_STREAKS.value();
 
     // Distant Horizons LOD field.
     private static final Supplier<Boolean> DH_LOD = () -> CausticaConfig.Rt.Dh.LOD_ENABLED.value();
+    // The LOD field's own far fade, whose dials mean nothing while it is off.
+    private static final Supplier<Boolean> LOD_FADE = () -> CausticaConfig.Rt.Dh.LOD_FADE_ENABLED.value();
 
     // Wind sway for traced plants; its three dials are inert with the switch off.
     private static final Supplier<Boolean> FOLIAGE_SWAY = () -> CausticaConfig.Rt.Foliage.SWAY_ENABLED.value();
@@ -448,6 +457,8 @@ public final class CausticaSettings {
         count(out, Page.RAY_TRACING, "terrain", "foliage.sway-radius", SETTING + "foliageSwayRadius",
                 CausticaConfig.Rt.Foliage.SWAY_RADIUS, 0, 96, 4, Impact.MEDIUM,
                 Gate.under("foliage.sway", FOLIAGE_SWAY));
+        toggle(out, Page.RAY_TRACING, "terrain", "time-warp.foliage", RT + "timeWarpFoliage",
+                CausticaConfig.Rt.TimeWarp.FOLIAGE, Gate.under("foliage.sway", FOLIAGE_SWAY));
 
         // Distant Horizons LOD field: the far terrain the ray tracer draws from DH's columns. Inert
         // without the DH mod, so the whole group hides behind its master switch.
@@ -456,6 +467,17 @@ public final class CausticaSettings {
         count(out, Page.RAY_TRACING, "terrain", "dh.lod-max-distance", SETTING + "dhLodMaxDistance",
                 CausticaConfig.Rt.Dh.MAX_DISTANCE, 0, 32768, 256, Impact.MEDIUM,
                 Gate.under("dh.lod", DH_LOD));
+        // The LOD field's own far fade. It is a separate feature from the render edge's fade, so it has
+        // its own switch and its own dials: the render distance's fade never reaches LOD terrain, and this
+        // one never reaches inside the render distance.
+        toggle(out, Page.RAY_TRACING, "terrain", "dh.lod-fade", SETTING + "dhLodFade",
+                CausticaConfig.Rt.Dh.LOD_FADE_ENABLED, Gate.under("dh.lod", DH_LOD));
+        scaled(out, Page.RAY_TRACING, "terrain", "dh.lod-fade-opacity", SETTING + "dhLodFadeOpacity",
+                CausticaConfig.Rt.Dh.LOD_FADE_OPACITY, 0, 100, 5, 100.0, Unit.PERCENT, Impact.LOW,
+                Gate.under("dh.lod-fade", LOD_FADE));
+        count(out, Page.RAY_TRACING, "terrain", "dh.lod-fade-start", SETTING + "dhLodFadeStart",
+                CausticaConfig.Rt.Dh.LOD_FADE_START, 0, 32768, 64, Impact.LOW,
+                Gate.under("dh.lod-fade", LOD_FADE));
         toggle(out, Page.RAY_TRACING, "terrain", "dh.lod-emissive", SETTING + "dhLodEmissive",
                 CausticaConfig.Rt.Dh.EMISSIVE, Gate.under("dh.lod", DH_LOD));
         toggle(out, Page.RAY_TRACING, "terrain", "dh.lod-textures", SETTING + "dhLodTextures",
@@ -526,6 +548,9 @@ public final class CausticaSettings {
         scaled(out, Page.VOLUME, "fog", "volume.fog-sun", RT + "fogSun",
                 CausticaConfig.Rt.Volume.FOG_SUN, 0, 800, 40, 100.0, Unit.PERCENT, Impact.LOW,
                 Gate.under("volume.fog", FOG_ENABLED));
+        count(out, Page.VOLUME, "fog", "volume.fog-haze-samples", RT + "fogHazeSamples",
+                CausticaConfig.Rt.Volume.FOG_HAZE_SAMPLES, 2, 16, 1, Impact.MEDIUM,
+                Gate.under("volume.fog", FOG_ENABLED));
 
         // The patchy band ("sea of clouds"): its own group because it is the only part of the fog that
         // is not a uniform medium — a band between two heights, lit by its own noise field.
@@ -556,39 +581,77 @@ public final class CausticaSettings {
         scaled(out, Page.VOLUME, "fog-layer", "volume.fog-layer-veil", RT + "fogLayerVeil",
                 CausticaConfig.Rt.Volume.FOG_LAYER_VEIL, 0, 100, 5, 100.0, Unit.PERCENT,
                 Impact.LOW, Gate.under("volume.fog-layer", FOG_LAYER_ON));
+        count(out, Page.VOLUME, "fog-layer", "volume.fog-layer-steps", RT + "fogLayerSteps",
+                CausticaConfig.Rt.Volume.FOG_LAYER_STEPS, 2, 32, 1, Impact.HIGH,
+                Gate.under("volume.fog-layer", FOG_LAYER_ON));
         // ---- Sky & clouds: what is above the terrain -------------------------------------------------
         countWithReadout(out, Page.SKY, "clouds", "volume.cloud-mode", RT + "cloudMode",
-                CausticaConfig.Rt.Volume.CLOUD_MODE, 0, 1, 1, Impact.HIGH, Gate.OPEN,
+                CausticaConfig.Rt.Volume.CLOUD_MODE, 0, 2, 1, Impact.HIGH, Gate.OPEN,
                 () -> cloudModeLabel(CausticaConfig.Rt.Volume.CLOUD_MODE.value()));
         toggle(out, Page.SKY, "clouds", "volume.cloud-shadow", RT + "cloudShadow",
                 CausticaConfig.Rt.Volume.CLOUD_SHADOW, Gate.under("volume.cloud-mode", CLOUD_ON));
+        toggle(out, Page.SKY, "clouds", "volume.cloud-half-res", RT + "cloudHalfRes",
+                CausticaConfig.Rt.Volume.CLOUD_HALF_RES, Gate.under("volume.cloud-mode", CLOUD_MARCHED));
         scaled(out, Page.SKY, "clouds", "volume.cloud-speed", RT + "cloudSpeed",
                 CausticaConfig.Rt.Volume.CLOUD_SPEED, 0, 300, 10, 100.0, Unit.PERCENT,
                 Impact.LOW, Gate.under("volume.cloud-mode", CLOUD_ON));
+        // The box layer's own pace, so the two modes can drift at different speeds. It reads the same
+        // wind direction the rain streaks set.
+        scaled(out, Page.SKY, "clouds", "volume.cloud-flat-speed", RT + "cloudFlatSpeed",
+                CausticaConfig.Rt.Volume.CLOUD_FLAT_SPEED, 0, 300, 10, 100.0, Unit.PERCENT,
+                Impact.LOW, Gate.under("volume.cloud-mode", CLOUD_FLAT));
+        // How fast the shapes themselves change: a scroll through the noise volume's height axis,
+        // which both layers read. Independent of how fast either field travels.
+        scaled(out, Page.SKY, "clouds", "volume.cloud-evolution", RT + "cloudEvolution",
+                CausticaConfig.Rt.Volume.CLOUD_EVOLUTION, 0, 300, 10, 100.0, Unit.PERCENT,
+                Impact.LOW, Gate.under("volume.cloud-mode", CLOUD_ON));
+        // Both layers read the weather response: the deck thickens and darkens its medium with it, the
+        // flat sheet closes its coverage toward the overcast one.
+        scaled(out, Page.SKY, "clouds", "volume.cloud-rain", RT + "cloudRain",
+                CausticaConfig.Rt.Volume.CLOUD_RAIN, 0, 100, 5, 100.0, Unit.PERCENT,
+                Impact.LOW, Gate.under("volume.cloud-mode", CLOUD_ON));
+        // The sky half of the day-clock warp: the deck and the fog band share a clock, so this races
+        // both. Ungated because the fog can drift while the visible deck is off.
+        toggle(out, Page.SKY, "clouds", "time-warp.clouds", RT + "timeWarpClouds",
+                CausticaConfig.Rt.TimeWarp.CLOUDS);
 
-        // The marched deck's own option set. Every row here is dead with the deck off, so they all share
-        // one gate: the mode itself.
+        // The deck's own option set. The rows the flat layer also reads share one gate: the mode being
+        // on at all. The rest describe the medium or the deck's height — its altitude, thickness,
+        // density, light gains and step budgets — and grey out while the flat layer renders, because
+        // vanilla's box layer sits at vanilla's own height and has no column for them to describe.
         scaled(out, Page.SKY, "cloud-vol", "volume.cloud-vol-altitude", RT + "volAltitude",
                 CausticaConfig.Rt.Volume.VOL_ALTITUDE, 100, 3000, 50, 1.0, Unit.COUNT,
-                Impact.LOW, Gate.under("volume.cloud-mode", CLOUD_ON));
+                Impact.LOW, Gate.under("volume.cloud-mode", CLOUD_MARCHED));
         scaled(out, Page.SKY, "cloud-vol", "volume.cloud-vol-thickness", RT + "volThickness",
                 CausticaConfig.Rt.Volume.VOL_THICKNESS, 100, 3000, 50, 1.0, Unit.COUNT,
-                Impact.LOW, Gate.under("volume.cloud-mode", CLOUD_ON));
+                Impact.LOW, Gate.under("volume.cloud-mode", CLOUD_MARCHED));
         scaled(out, Page.SKY, "cloud-vol", "volume.cloud-vol-coverage", RT + "volCoverage",
                 CausticaConfig.Rt.Volume.VOL_COVERAGE, 5, 98, 5, 100.0, Unit.PERCENT,
                 Impact.LOW, Gate.under("volume.cloud-mode", CLOUD_ON));
         scaled(out, Page.SKY, "cloud-vol", "volume.cloud-vol-density", RT + "volDensity",
                 CausticaConfig.Rt.Volume.VOL_DENSITY, 1, 300, 5, 100.0, Unit.PERCENT,
-                Impact.LOW, Gate.under("volume.cloud-mode", CLOUD_ON));
+                Impact.LOW, Gate.under("volume.cloud-mode", CLOUD_MARCHED));
         scaled(out, Page.SKY, "cloud-vol", "volume.cloud-vol-scale", RT + "volScale",
                 CausticaConfig.Rt.Volume.VOL_SCALE, 10, 300, 10, 100.0, Unit.PERCENT,
                 Impact.LOW, Gate.under("volume.cloud-mode", CLOUD_ON));
         scaled(out, Page.SKY, "cloud-vol", "volume.cloud-vol-sunlight", RT + "volSunlight",
                 CausticaConfig.Rt.Volume.VOL_SUNLIGHT, 0, 800, 25, 100.0, Unit.PERCENT,
-                Impact.LOW, Gate.under("volume.cloud-mode", CLOUD_ON));
+                Impact.LOW, Gate.under("volume.cloud-mode", CLOUD_MARCHED));
         scaled(out, Page.SKY, "cloud-vol", "volume.cloud-vol-quality", RT + "volQuality",
                 CausticaConfig.Rt.Volume.VOL_QUALITY, 40, 300, 10, 100.0, Unit.PERCENT,
-                Impact.HIGH, Gate.under("volume.cloud-mode", CLOUD_ON));
+                Impact.HIGH, Gate.under("volume.cloud-mode", CLOUD_MARCHED));
+        // The deck's frame-cost dials. They sit below the quality tier because they do not scale with it:
+        // the tier buys samples, these bound how far and how often the march spends them, so a player can
+        // keep the look of a tier and cut what it costs on a slower frame.
+        scaled(out, Page.SKY, "cloud-vol", "volume.cloud-vol-max-march", RT + "volMaxMarch",
+                CausticaConfig.Rt.Volume.VOL_MAX_MARCH, 1000, 20000, 500, 1.0, Unit.COUNT,
+                Impact.HIGH, Gate.under("volume.cloud-mode", CLOUD_MARCHED));
+        scaled(out, Page.SKY, "cloud-vol", "volume.cloud-vol-empty-step", RT + "volEmptyStep",
+                CausticaConfig.Rt.Volume.VOL_EMPTY_STEP, 100, 800, 25, 100.0, Unit.MULTIPLE,
+                Impact.HIGH, Gate.under("volume.cloud-mode", CLOUD_MARCHED));
+        count(out, Page.SKY, "cloud-vol", "volume.cloud-vol-bounce-steps", RT + "volBounceSteps",
+                CausticaConfig.Rt.Volume.VOL_BOUNCE_STEPS, 4, 48, 2, Impact.MEDIUM,
+                Gate.under("volume.cloud-mode", CLOUD_MARCHED));
         // The render edge's fade. It needs no density dial because there is no density: the coverage is a
         // blend weight toward the sky, so the opacity at the edge is the whole shape of the effect and the
         // render distance only decides where that edge sits.
@@ -605,6 +668,8 @@ public final class CausticaSettings {
                 CausticaConfig.Rt.Sky.VANILLA_SUN);
         toggle(out, Page.SKY, "sky", "sky.vanilla-moon", RT + "vanillaMoon",
                 CausticaConfig.Rt.Sky.VANILLA_MOON);
+        toggle(out, Page.SKY, "sky", "sky.aurora", RT + "aurora",
+                CausticaConfig.Rt.Sky.AURORA);
         scaled(out, Page.SKY, "sky", "sky.rain-darkening", RT + "rainSkyDarkening",
                 CausticaConfig.Rt.Sky.RAIN_SKY_DARKENING, 0, 100, 5, 100.0, Unit.PERCENT,
                 Impact.MEDIUM);
@@ -651,6 +716,12 @@ public final class CausticaSettings {
         scaled(out, Page.SKY, "weather", "sky.snow-brightness", RT + "snowBrightness",
                 CausticaConfig.Rt.Sky.SNOW_BRIGHTNESS, 0, 100, 5, 100.0, Unit.PERCENT, Impact.LOW,
                 Gate.under("sky.rain-streaks", RAIN_STREAKS));
+        // The bow and the lens are what the shower leaves behind and what it puts on the camera;
+        // neither depends on the falling drops being drawn, so both sit beside the weather switch.
+        toggle(out, Page.SKY, "weather", "sky.rainbow", RT + "rainbow",
+                CausticaConfig.Rt.Sky.RAINBOW);
+        toggle(out, Page.SKY, "weather", "sky.screen-droplets", RT + "screenDroplets",
+                CausticaConfig.Rt.Sky.SCREEN_DROPLETS);
 
         // ---- Materials: what a surface is made of ---------------------------------------------------
         // Everything here describes the surface itself rather than the world around it, which is why the
@@ -738,6 +809,8 @@ public final class CausticaSettings {
         scaled(out, Page.WATER, "water", "composite.water-wave-speed", RT + "waterWaveSpeed",
                 CausticaConfig.Rt.Composite.WATER_WAVE_SPEED, 0, 300, 5, 100.0, Unit.PERCENT, Impact.LOW,
                 Gate.under("composite.water-waves", WATER_WAVES));
+        toggle(out, Page.WATER, "water", "time-warp.water", RT + "timeWarpWater",
+                CausticaConfig.Rt.TimeWarp.WATER, Gate.under("composite.water-waves", WATER_WAVES));
         scaled(out, Page.WATER, "water", "composite.water-reflection", RT + "waterReflection",
                 CausticaConfig.Rt.Composite.WATER_REFLECTION, 0, 100, 5, 100.0, Unit.PERCENT, Impact.LOW);
 
@@ -974,7 +1047,7 @@ public final class CausticaSettings {
 
         // ---- Diagnostics: what only exists to look at a buffer or a log -------------------------------
         count(out, Page.DIAGNOSTICS, "debug", "composite.debug-view", RT + "debugView",
-                CausticaConfig.Rt.Composite.DEBUG_VIEW, 0, 13, 1, Impact.LOW, RT + "debugView.");
+                CausticaConfig.Rt.Composite.DEBUG_VIEW, 0, 14, 1, Impact.LOW, RT + "debugView.");
         toggle(out, Page.DIAGNOSTICS, "debug", "lights.stats", SETTING + "lightStats",
                 CausticaConfig.Rt.Lights.STATS);
         toggle(out, Page.DIAGNOSTICS, "debug", "lights.dump", SETTING + "lightDump",
@@ -1045,9 +1118,10 @@ public final class CausticaSettings {
      * the stored preset value, so a player who turns one switch off sees "Custom" instead of the tier they
      * last clicked.
      */
-    /** The cloud mode's label: the option is a count because the mode is a choice among four names. */
+    /** The cloud mode's label: the option is a count because the mode is a choice among named styles. */
     private static Component cloudModeLabel(int mode) {
-        return Component.translatable(RT + "volumeCloudMode." + Math.clamp(mode, 0, 1));
+        return Component.translatable(RT + "volumeCloudMode." + Math.clamp(mode,
+                CausticaConfig.Rt.Volume.CLOUD_OFF, CausticaConfig.Rt.Volume.CLOUD_FLAT));
     }
 
     private static Component qualityLabel(int tier) {

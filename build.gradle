@@ -184,6 +184,10 @@ abstract class CompileShaders extends DefaultTask {
 		def shadowOnlyDefines = ["-DCAUSTICA_NO_VISIBLE_CLOUD_PATH"]
 		def noMarchDefines = ["-DCAUSTICA_NO_MARCH_PATH"]
 		def leanDefines = ["-DCAUSTICA_NO_VOLUME_PATH"] + noCloudDefines
+		// The flat cloud layer: the volumetric deck's march, light march and reference-unit bridge are
+		// compiled out, and only the box walk remains. Records built with it are dispatched while
+		// volume.cloud-mode is Flat, so that mode pays for one slab crossing instead of a march.
+		def flatDefines = ["-DCAUSTICA_FLAT_CLOUD_PATH"]
 		// The radiance-probe grid is inert while Radiance Cache is off, but its inlined gather code
 		// still holds registers in the raygen, so the lean tier gets a probe-free twin for that case.
 		def noProbeDefines = ["-DCAUSTICA_NO_PROBE_PATH"]
@@ -192,6 +196,12 @@ abstract class CompileShaders extends DefaultTask {
 		// the raygen a large slice of its live state around every shadow ray.
 		def noRisDefines = ["-DCAUSTICA_NO_RIS_PATH"]
 		def leanFastDefines = leanDefines + noProbeDefines + noRisDefines
+		// The flat layer with everything else the frame does not run compiled out: the fog/water
+		// integrals (their switches are off), the probe grid and the ReSTIR reservoirs (their features
+		// are off). The render edge's fade is a blend, not an integral, and compiles into this tier too.
+		// It is the flat twin of the lean tier, and it exists for the same reason: inert code
+		// in the raygen still holds registers, and on a 6 GB laptop that is most of a cloud's cost.
+		def flatFastDefines = flatDefines + noMarchDefines + noProbeDefines + noRisDefines + ["-DCAUSTICA_NO_VOLUME_PATH"]
 		def serDefines = ["-DCAUSTICA_ENABLE_EXT_SER", "-capability", "spvShaderInvocationReorderEXT"]
 		def shaderFiles = srcDir.get().asFileTree.matching {
 			include stageIncludes
@@ -267,6 +277,15 @@ abstract class CompileShaders extends DefaultTask {
 						shadowOnlyDefines + noMarchDefines)
 				compileOneSlang(src, new File(scratchDir, "pipelines/world/indirect_shadow_only_no_march_ser.rgen.spv"),
 						shadowOnlyDefines + noMarchDefines + serDefines)
+				// The flat layer's own pair: no deck march, no light march, no reference units. SER is
+				// not compiled here, so a flat frame traces without the reorder extension - the layer is
+				// one box crossing and has nothing to reorder.
+				compileOneSlang(src, new File(scratchDir, "pipelines/world/indirect_flat.rgen.spv"),
+						flatDefines)
+				compileOneSlang(src, new File(scratchDir, "pipelines/world/indirect_flat_no_march.rgen.spv"),
+						flatDefines + noMarchDefines)
+				compileOneSlang(src, new File(scratchDir, "pipelines/world/indirect_flat_fast.rgen.spv"),
+						flatFastDefines)
 			} else if (worldPrimaryRaygen) {
 				compileOneSlang(src, spv, [])
 				compileOneSlang(src, new File(scratchDir, "pipelines/world/primary_lean.rgen.spv"),
@@ -281,6 +300,12 @@ abstract class CompileShaders extends DefaultTask {
 						noCloudDefines + noMarchDefines)
 				compileOneSlang(src, new File(scratchDir, "pipelines/world/primary_shadow_only_no_march.rgen.spv"),
 						shadowOnlyDefines + noMarchDefines)
+				compileOneSlang(src, new File(scratchDir, "pipelines/world/primary_flat.rgen.spv"),
+						flatDefines)
+				compileOneSlang(src, new File(scratchDir, "pipelines/world/primary_flat_no_march.rgen.spv"),
+						flatDefines + noMarchDefines)
+				compileOneSlang(src, new File(scratchDir, "pipelines/world/primary_flat_fast.rgen.spv"),
+						flatFastDefines)
 			} else if (worldMonolithicRaygen) {
 				compileOneSlang(src, spv, [])
 				compileOneSlang(src, new File(scratchDir, "pipelines/world/monolithic_lean.rgen.spv"),
@@ -292,10 +317,16 @@ abstract class CompileShaders extends DefaultTask {
 						leanNoProbeDefines)
 				compileOneSlang(src, new File(scratchDir, "pipelines/world/monolithic_lean_fast.rgen.spv"),
 						leanFastDefines)
+				compileOneSlang(src, new File(scratchDir, "pipelines/world/monolithic_flat.rgen.spv"),
+						flatDefines)
+				compileOneSlang(src, new File(scratchDir, "pipelines/world/monolithic_flat_fast.rgen.spv"),
+						flatFastDefines)
 			} else if (worldSkyMiss) {
 				compileOneSlang(src, spv, [])
 				compileOneSlang(src, new File(scratchDir, "pipelines/world/sky_no_cloud.rmiss.spv"),
 						noCloudDefines)
+				compileOneSlang(src, new File(scratchDir, "pipelines/world/sky_flat.rmiss.spv"),
+						flatDefines)
 			} else if (base == "pipelines/world/rtxdi.rgen" || base == "pipelines/world/rtxdi_spatial.rgen") {
 				// The RTXDI library's own headers rely on implicit uint-to-bool conversions, which this
 				// project escalates to errors; the warning stays enabled for every other shader.

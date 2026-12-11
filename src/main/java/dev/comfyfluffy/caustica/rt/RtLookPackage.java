@@ -29,7 +29,7 @@ public record RtLookPackage(
         Lighting lighting,
         Sky sky,
         End end) {
-    public static final int SCHEMA_VERSION = 4;
+    public static final int SCHEMA_VERSION = 5;
     /** Shared with the bloom pipeline so a bad package fails at load, not at resize. */
     private static final int MAX_BLOOM_LEVELS = RtBloomPipeline.MAX_LEVELS;
     public static final String DEFAULT_ID = "default";
@@ -105,11 +105,19 @@ public record RtLookPackage(
                 positive(lightingJson, "blockEmissionLuminanceCdM2", jsonResource),
                 nonNegative(lightingJson, "nightAirglowLuminanceCdM2", jsonResource),
                 nonNegative(lightingJson, "starLuminanceCdM2", jsonResource),
-                nonNegative(lightingJson, "moonPhaseFixedFraction", jsonResource));
+                nonNegative(lightingJson, "moonPhaseFixedFraction", jsonResource),
+                nonNegative(lightingJson, "moonDiscLuminanceCdM2", jsonResource),
+                nonNegative(lightingJson, "auroraLuminanceCdM2", jsonResource));
         if (lighting.moonPhaseFixedFraction() > 1.0f) {
             throw new IllegalArgumentException(jsonResource
                     + ": lighting.moonPhaseFixedFraction must be in [0,1]");
         }
+        requireRange(lighting.moonDiscLuminanceCdM2(), 0.1f, 100000.0f,
+                jsonResource, "lighting.moonDiscLuminanceCdM2");
+        // The aurora is a visible sky emission, not a light anchor: its authored level is the peak green
+        // luminance the display chain sees, and it may be zero to ship the effect dark.
+        requireRange(lighting.auroraLuminanceCdM2(), 0.0f, 10000.0f,
+                jsonResource, "lighting.auroraLuminanceCdM2");
 
         JsonObject skyJson = requiredObject(root, "sky");
         Sky sky = new Sky(
@@ -299,7 +307,22 @@ public record RtLookPackage(
             float blockEmissionLuminanceCdM2,
             float nightAirglowLuminanceCdM2,
             float starLuminanceCdM2,
-            float moonPhaseFixedFraction) {
+            float moonPhaseFixedFraction,
+            /**
+             * Surface luminance the full moon is DRAWN at (cd/m² of its sunlit highlands). Authored rather
+             * than derived from {@code moonIlluminanceLux} and the disc's solid angle, because at the
+             * exposure a night frame lands on that derivation lands within 2% of display white and the
+             * ACES output transform then renders the whole disc as one value. The light the moon delivers
+             * is still {@code moonIlluminanceLux} through NEE, so terrain under it does not move with this.
+             */
+            float moonDiscLuminanceCdM2,
+            /**
+             * Luminance scale (cd/m²) the aurora's fully-open green edge is shaded at. The curtains are
+             * an emissive sky layer drawn only over snow at night; the colour weights and the curtain
+             * mask decide what a given pixel reaches, so this is authored against the night exposure
+             * rather than derived from any light anchor.
+             */
+            float auroraLuminanceCdM2) {
         public float moonPhaseFraction() {
             return 1.0f - moonPhaseFixedFraction;
         }

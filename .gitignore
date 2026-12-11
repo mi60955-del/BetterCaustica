@@ -26,12 +26,18 @@ tools/bounce-sweep-out/
 tools/parallax-preview-out/
 tools/water-preview-out/
 tools/dof-preview-out/
+tools/aurora-preview-out/
+tools/moon-preview-out/
+tools/rainbow-preview-out/
+tools/cloud_tune/cache/
+tools/cloud_tune/out/
 
 # Local experiment outputs
 tools/glass-shadow-lab/shots/
 tools/rr-refraction-probe/out*/
 
 # Local scratch
+.backup/
 .kimi-tmp/
 .zcode/
 .tmp-crashreport/

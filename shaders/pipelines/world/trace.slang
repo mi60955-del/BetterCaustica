@@ -21,9 +21,15 @@ public static const uint SBT_SHADOW = TERRAIN_BUCKETS;
 public static const uint SBT_STRIDE_BUCKET = 1u;
 public static const uint MISS_GUIDE = 1u;
 public static const uint MISS_NO_CLOUD_RADIANCE = 2u;
-// Raygens that compile the visible cloud layer out use the no-cloud sky miss record. Keeping the
-// choice in a compile-time constant removes both the cloud miss shader's code and its register cost.
-#ifdef CAUSTICA_NO_VISIBLE_CLOUD_PATH
+// The flat cloud layer's own sky record. A raygen that compiles the volumetric deck out selects it,
+// so a flat frame's sky never carries the march's registers.
+public static const uint MISS_FLAT_RADIANCE = 3u;
+// Raygens that compile the volumetric deck out use the no-cloud sky miss record, and the flat record
+// uses its own. Keeping the choice in a compile-time constant removes both the marching code and its
+// register cost from the record that does not draw it.
+#ifdef CAUSTICA_FLAT_CLOUD_PATH
+public static const uint MISS_RADIANCE = MISS_FLAT_RADIANCE;
+#elif defined(CAUSTICA_NO_VISIBLE_CLOUD_PATH)
 public static const uint MISS_RADIANCE = MISS_NO_CLOUD_RADIANCE;
 #else
 public static const uint MISS_RADIANCE = 0u;
@@ -72,11 +78,14 @@ public Payload makeRadiancePayload(uint flags, uint rayCone) {
 // shaders directly and therefore requires no invocation-reorder capability. `guideStable` marks a trace
 // whose result only feeds the guide buffers (see PAYLOAD_GUIDE_STABLE): alpha coverage must then resolve
 // deterministically, or the guide flips per frame and DLSS-RR has nothing to demodulate against.
+// `cloudExternal` marks the camera segment of a half-resolution-deck frame, whose miss reads the deck
+// image cloud_half.rgen wrote rather than marching it.
 public void traceRadiance(uint cullMask, float3 ro, float tmin, float3 rd, float tmax,
                     bool showCelestial, float rayConeWidth, float rayConeSpread,
-                    bool guideStable) {
+                    bool guideStable, bool cloudExternal) {
     payload = makeRadiancePayload((showCelestial ? PAYLOAD_SHOW_CELESTIAL : 0u)
-                    | (guideStable ? PAYLOAD_GUIDE_STABLE : 0u),
+                    | (guideStable ? PAYLOAD_GUIDE_STABLE : 0u)
+                    | (cloudExternal ? PAYLOAD_CLOUD_EXTERNAL : 0u),
             packHalf2(float2(rayConeWidth, rayConeSpread)));
     TraceRay(topLevelAS, RAY_FLAG_NONE, cullMask,
             SBT_RADIANCE, SBT_STRIDE_BUCKET, MISS_RADIANCE,

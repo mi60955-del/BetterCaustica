@@ -15,6 +15,7 @@
 // would be counted twice against the direct light and show up as fireflies. The atmosphere and the stars
 // are added on every miss at any bounce: stars are not a NEE light, so they never double-count.
 import world_common;
+import world_core;
 import sky;
 import volume;
 import itrp_volume;
@@ -31,6 +32,15 @@ import bindings;
 // glossy lobe. Deriving from illuminance keeps the drawn body's total power equal to the real one's at
 // whatever size it is drawn, and costs nothing visually: the result still sits ~15 EV over an 18%-grey
 // noon surface, which the ACES 2.0 output transform renders as pure white either way.
+//
+// The Moon is the exception, and it is a display constraint rather than a photometric one. At the
+// exposure a night frame lands on, the sun's rule puts the moon's disc within 2% of display white -- the
+// same "pure white either way" that is correct for the sun is exactly wrong for the one body close enough
+// to read a surface on, because the ACES 2.0 shoulder then renders every mare, crater and limb in the same
+// white. Its drawn level is therefore authored (look.json lighting.moonDiscLuminanceCdM2) so the sunlit
+// highlands land just under white and the maria a stop below: a photograph of the moon, not a silhouette
+// of it. The light the moon DELIVERS is untouched -- that is still moonIlluminanceLux through NEE -- so
+// what a surface under it receives does not move with this number.
 float3 discRadiance(float illuminance, float halfAngle) {
     float side = 2.0 * tan(halfAngle);      // the square spans this much on a side, gnomonically
     return float3(illuminance / max(side * side, 1.0e-8));
@@ -115,34 +125,101 @@ static const float DISC_EDGE = 0.04;
 // would sit level and the Moon would look like a clock hand.
 static const float MOON_AXIS_TILT = 0.41;
 
-// One lattice cell of the Moon's mare field.
-static float moonCell(int2 c) {
-    uint n = uint(c.x) * 1619u + uint(c.y) * 31337u + 4021u;
+// Fraction of the drawn radius the Moon's limb fades over. Wider than the sun's: the moon is drawn at
+// ~22.6 degrees across, so this is ~7 px at 1080p, and a body with a visible surface must not end on a line.
+static const float MOON_LIMB = 0.045;
+
+// ---- The Moon's surface ---------------------------------------------------------------------------
+//
+// Albedo only. A miss shader has no derivatives and the body is drawn without a normal map, so relief has
+// to be carried by brightness: the maria are broad dark basins, a crater is a dark floor under a faint
+// bright rim, and the highlands carry a fine grain. Every layer is sampled at the surface point on the
+// sphere -- the disc's own normal, not its gnomonic offset -- so the pattern foreshortens toward the limb
+// the way a real surface does instead of sliding across the quad like a decal.
+
+static const float2 MOON_MARE_BAND   = float2(0.46, 0.53);  // fBm level the maria start and saturate
+static const float  MOON_MARE_CELLS   = 0.95;
+static const float  MOON_MARE_WARP    = 0.45;
+static const float  MOON_MARE_DARKEN  = 0.46;
+static const float  MOON_GRAIN        = 0.09;
+// A crater's centre is inset this far (in cell units, half-width) so the whole body stays inside its cell.
+static const float  MOON_CRATER_INSET = 0.22;
+static const float  MOON_CRATER_RIM   = 0.13;   // brightness of the raised rim
+static const float  MOON_CRATER_FLOOR = 0.24;   // depth of the dark floor
+static const float2 MOON_CRATER_WALL  = float2(0.86, 0.97);  // where the rim rises out of the floor
+static const float2 MOON_CRATER_HALO  = float2(1.00, 1.30);  // ejecta fade outside the rim
+static const float2 MOON_CRATER_BOWL  = float2(0.45, 0.80);  // floor-to-wall transition
+
+// One lattice cell of the Moon's surface: the mare field's 2D hash extended with a third prime and a
+// per-layer salt, so one lattice serves every layer without their patterns correlating.
+static float moonCell3(int3 c, uint salt) {
+    uint n = uint(c.x) * 1619u + uint(c.y) * 31337u + uint(c.z) * 6971u + salt * 2654435761u + 4021u;
     n = (n << 13) ^ n;
     n = (n * (n * n * 15731u + 789221u) + 1376312589u) & 0x7FFFFFFFu;
     return float(n) * (1.0 / 2147483648.0);
 }
 
-// Quintic value noise. The weights' derivative vanishes at both cell edges, so the field is C1 and a mare
-// boundary cannot turn into a crease on the limb the way a bilinear lattice would.
-static float moonNoise(float2 coord) {
-    float2 i0 = floor(coord);
-    float2 f = coord - i0;
-    float2 w = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
-    int2 c = int2(i0);
-    float a = moonCell(c);
-    float b = moonCell(c + int2(1, 0));
-    float d = moonCell(c + int2(0, 1));
-    float e = moonCell(c + int2(1, 1));
-    return (a + (b - a) * w.x) * (1.0 - w.y) + (d + (e - d) * w.x) * w.y;
+// Trilinear quintic value noise. The weights' derivative vanishes at both cell edges, so the field is C1
+// and a crater wall cannot turn into a crease on the limb the way a bilinear lattice would.
+static float moonNoise3(float3 p, uint salt) {
+    float3 i0 = floor(p);
+    float3 f = p - i0;
+    float3 w = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    int3 c = int3(i0);
+    float x00 = lerp(moonCell3(c, salt), moonCell3(c + int3(1, 0, 0), salt), w.x);
+    float x10 = lerp(moonCell3(c + int3(0, 1, 0), salt), moonCell3(c + int3(1, 1, 0), salt), w.x);
+    float x01 = lerp(moonCell3(c + int3(0, 0, 1), salt), moonCell3(c + int3(1, 0, 1), salt), w.x);
+    float x11 = lerp(moonCell3(c + int3(0, 1, 1), salt), moonCell3(c + int3(1, 1, 1), salt), w.x);
+    return lerp(lerp(x00, x10, w.y), lerp(x01, x11, w.y), w.z);
 }
 
-// Relative surface brightness. The absolute level is already fixed by the illuminance and the disc area,
-// so this only carries the pattern: dark maria, brighter mottled highlands.
-static float moonPattern(float2 p) {
-    float mare = smoothstep(0.54, 0.72, moonNoise(p * 2.3 + float2(11.0, 7.0)));
-    float mottle = moonNoise(p * 7.5 + float2(3.0, 19.0)) * 2.0 - 1.0;
-    return 1.0 - 0.55 * mare + 0.16 * mottle;
+// Three octaves of that lattice. A single octave thresholded into a mare mask reads as a painted patch;
+// the fractal edge is what makes the dark basins look like flood basalt.
+static float moonFbm(float3 p, float cells) {
+    return (moonNoise3(p * cells + float3(5.0, 11.0, 17.0), 0u)
+            + 0.5 * moonNoise3(p * (cells * 2.0) + float3(37.0, 3.0, 29.0), 0u)
+            + 0.25 * moonNoise3(p * (cells * 4.0) + float3(13.0, 47.0, 2.0), 0u))
+            * (1.0 / 1.75);
+}
+
+// One lattice layer of craters: at most one per cell, its centre inset so the body stays inside its cell.
+// Sampling the cell the surface point falls in -- not a neighbourhood -- is what keeps a crater field
+// affordable on a ray that lands on the disc, and the inset is what makes the single cell sufficient.
+static float moonCraterLayer(float3 p, float cell, uint salt, float2 radius, float occupancy,
+                             float strength) {
+    float3 g = p / cell;
+    float3 base = floor(g);
+    float3 f = g - base - 0.5;
+    int3 c = int3(base);
+    // Occupancy is hashed first and rejects most cells before the centre costs three more hashes.
+    float h0 = moonCell3(c, salt);
+    if (h0 < occupancy) {
+        return 0.0;
+    }
+    float3 centre = (float3(moonCell3(c, salt + 1u), moonCell3(c, salt + 2u),
+                            moonCell3(c, salt + 3u)) - 0.5) * (2.0 * MOON_CRATER_INSET);
+    float d = length(f - centre) / lerp(radius.x, radius.y, h0);
+    float wall = smoothstep(MOON_CRATER_WALL.x, MOON_CRATER_WALL.y, d)
+            * (1.0 - smoothstep(MOON_CRATER_HALO.x, MOON_CRATER_HALO.y, d));
+    float bowl = 1.0 - smoothstep(MOON_CRATER_BOWL.x, MOON_CRATER_BOWL.y, d);
+    return strength * (MOON_CRATER_RIM * wall - MOON_CRATER_FLOOR * bowl);
+}
+
+/** Surface albedo at a sphere normal, 0..~1.35. `mu` is the normal's view component. */
+static float moonSurface(float3 n, float mu) {
+    float warp = moonNoise3(n * 1.7 + float3(19.0, 31.0, 7.0), 0u) - 0.5;
+    float3 pw = n + float3(warp * MOON_MARE_WARP, warp * MOON_MARE_WARP * 0.6,
+                           -warp * MOON_MARE_WARP * 0.8);
+    float mare = smoothstep(MOON_MARE_BAND.x, MOON_MARE_BAND.y, moonFbm(pw, MOON_MARE_CELLS));
+    // The two finest crater layers fade out at the limb: their features shrink below a pixel there anyway,
+    // and a pattern that keeps full contrast into the foreshortened rim only aliases.
+    float nearLimb = smoothstep(0.0, 0.30, mu);
+    float relief = moonCraterLayer(n, 0.300, 3u, float2(0.13, 0.30), 0.24, 1.15)
+            + moonCraterLayer(n, 0.105, 11u, float2(0.14, 0.30), 0.20, 0.75) * (0.5 + 0.5 * nearLimb)
+            + moonCraterLayer(n, 0.048, 29u, float2(0.16, 0.30), 0.14, 0.40) * nearLimb;
+    float grain = (moonFbm(n, 26.0) - 0.5) * nearLimb;
+    float highland = 1.0 + relief * (1.0 - 0.6 * mare);
+    return (1.0 - MOON_MARE_DARKEN * mare) * highland + MOON_GRAIN * grain * (1.0 - 0.6 * mare);
 }
 
 /** The sun as a limb-darkened photosphere. `local` is the disc offset in units of its radius. */
@@ -163,19 +240,20 @@ static float3 realisticSun(SkyState state, float2 local, float3 extinction) {
 static float3 realisticMoon(SkyState state, float2 local, float3 sunLocal, float3 extinction) {
     float r = length(local);
     float mu = sqrt(max(1.0 - min(r * r, 1.0), 0.0));
-    float edge = 1.0 - smoothstep(1.0 - DISC_EDGE, 1.0 + DISC_EDGE, r);
+    // The window completes at the drawn radius rather than past it, so the body has no edge: it holds its
+    // full value to r = 1 - MOON_LIMB and reaches zero exactly where the disc ends.
+    float limbFade = 1.0 - smoothstep(1.0 - MOON_LIMB, 1.0, r);
     float3 n = normalize(float3(local.x, local.y, mu));   // surface normal, +z toward the viewer
     float cosI = max(0.0, dot(n, sunLocal));
     if (cosI <= 0.0) {
         return float3(0.0);                                // the unlit side of the terminator
     }
     // Mostly Lommel-Seeliger: unlike Lambert it keeps craters and mare edges visible near the terminator,
-    // which is where the surface reads as a surface. Scaled so a full moon's centre stays near unity.
+    // which is where the surface reads as a surface.
     float lambert = cosI;
     float lommel = cosI / max(cosI + mu, 1.0e-3);
     float shade = lerp(lambert, lommel * 2.0, 0.65);
-    return discRadianceCircular(state.moonFullIlluminance, state.moonAngularRadius)
-            * moonPattern(local) * shade * edge * extinction;
+    return float3(state.moonDiscLuminance) * moonSurface(n, mu) * shade * limbFade * extinction;
 }
 
 // ---- The End -------------------------------------------------------------------------------------
@@ -253,6 +331,29 @@ float3 endFlashQuadRadiance(float3 dir, SkyState state) {
 }
 
 /** Atmosphere in-scatter for a world direction: both bodies' slices of this frame's sky-view LUT. */
+#ifndef CAUSTICA_NO_VISIBLE_CLOUD_PATH
+// The half-resolution deck image at this ray's pixel, bilinear. cloud_half.rgen marches every texel
+// whether or not the full-resolution pixel lands on sky, so a texel under terrain still holds the cloud
+// its own direction would have shown and a read at a silhouette needs no depth weighting.
+float4 cloudHalfSample() {
+    uint2 dims = DispatchRaysDimensions().xy;
+    uint2 halfDims = (dims + 1u) / 2u;
+    float2 uv = (float2(DispatchRaysIndex().xy) + 0.5) / float2(dims);
+    float2 texel = uv * float2(halfDims) - 0.5;
+    int2 base = int2(floor(texel));
+    float2 f = texel - float2(base);
+    float4 sum = float4(0.0, 0.0, 0.0, 0.0);
+    for (int j = 0; j < 2; j++) {
+        for (int i = 0; i < 2; i++) {
+            int2 c = clamp(base + int2(i, j), int2(0, 0), int2(halfDims) - 1);
+            float weight = (i == 0 ? 1.0 - f.x : f.x) * (j == 0 ? 1.0 - f.y : f.y);
+            sum += cloudHalf[uint2(c)] * weight;
+        }
+    }
+    return sum;
+}
+#endif
+
 [shader("miss")]
 void main(inout Payload payload) {
     WorldPush worldPush = ConstPtr<WorldPush>(pc.worldPushAddr)[0];
@@ -290,6 +391,13 @@ void main(inout Payload payload) {
         // point, so it sets at the horizon line.
         float3 extinction = transmittanceToSpace(transmittanceLut, state.viewerRadiusKm, dir, 0.0);
         color += stars(dir, state, extinction);
+        // The aurora is an emission layer above the atmosphere, like a star: it is never a NEE light, so
+        // it is drawn at every bounce without a double-count, and the cloud composite below occludes it
+        // by exactly the deck's own alpha.
+        color += auroraRadiance(dir, state);
+        // The after-rain bow: sun through the drops the shower left in the air, drawn over the dome
+        // and behind the cloud composite below, which occludes it by the deck's own alpha.
+        color += rainbowRadiance(dir, state);
 
         if (showCelestial) {
             // Each body is drawn either from the celestials sprite, which keeps a resource pack's art winning,
@@ -331,11 +439,15 @@ void main(inout Payload payload) {
                     float3 texel = srgbToLinear(celestialsAtlas.SampleLevel(uv, 0.0).rgb);
                     float3 moonExtinction = transmittanceToSpace(transmittanceLut, state.viewerRadiusKm,
                             state.moonDir, state.moonAngularRadius);
-                    // The phase sprite already carries the lit shape; a contrast ramp suppresses its faint painted
-                    // halo while keeping that shape.
+                    // The phase sprite carries the lit shape, so its luminance is the shape: a contrast ramp
+                    // collapses the faint glow vanilla paints around the body while keeping that shape, and
+                    // the authored level then places the core inside the display range (see discRadiance).
                     float shape = smoothstep(0.0, 1.0, min(length(texel), 1.0));
-                    color += discRadiance(state.moonIlluminance, state.moonDiscHalfAngle)
-                           * moonExtinction * texel * shape;
+                    // Radial, and complete at the drawn radius: the sprite's painted glow decays instead of
+                    // being cut off by the quad's own border, which is a square edge across the sky.
+                    float window = 1.0 - smoothstep(1.0 - MOON_LIMB, 1.0, length(local));
+                    color += state.moonDiscLuminance * texel * shape * window
+                            * moonExtinction;
                 }
             } else {
                 float2 disc;
@@ -368,30 +480,60 @@ void main(inout Payload payload) {
         }
 
 #ifndef CAUSTICA_NO_VISIBLE_CLOUD_PATH
-        // The visible cloud layer: the marched deck composites over everything above — atmosphere,
-        // stars and the sun/moon discs — so a thick cloud occludes the disc by exactly its own alpha
-        // instead of the disc showing through. End-sky dimensions keep their dome untouched.
-        uint cloudMode = (worldPush.flags >> WORLD_CLOUD_MODE_SHIFT) & WORLD_CLOUD_MODE_MASK;
-        if (!endSky && cloudMode != 0u) {
-            CelestialLight light = dominantCelestialLight(state, transmittanceLut);
-            float rain = saturate(worldPush.cloudWorld.w * worldPush.cloudParams.y);
-            float3 sunDir = state.sunDir;
-            float scale = itrpCloudUnitScale(state, sunDir, rain);
-            float3 ambient = itrpReferenceSky(float3(0.0, 1.0, 0.0), sunDir, rain);
+        // The visible cloud layer composites over everything above — atmosphere, stars and the
+        // sun/moon discs — so a thick cloud occludes the disc by exactly its own alpha instead of the
+        // disc showing through. End-sky dimensions keep their dome untouched.
+        uint cloudMode = itrpCloudMode(worldPush);
+        // A guide-only trace discards the sky it computed, so the layer would be marched for nothing.
+        if (!endSky && cloudMode != WORLD_CLOUD_MODE_OFF
+                && (payload.flags & PAYLOAD_GUIDE_STABLE) == 0u) {
+            CelestialLight cloudLight = dominantCelestialLight(state, transmittanceLut);
             float3 camera = itrpAirSpace(worldPush, WorldRayOrigin());
-            // The detailed march (full light march, fine erosion) is drawn on the rays that can also
-            // see a celestial disc: the camera ray and specular bounces. A diffuse continuation is
-            // about to be averaged by the reconstruct anyway, and it is the bulk of the misses.
-            bool cameraRay = (payload.flags & PAYLOAD_SHOW_CELESTIAL) != 0u;
-            // The deck is lit in reference units and mapped to scene radiance by the unit bridge.
             VolumeParams vp = itrpVolumeParams(worldPush);
-            float nightAmplitude = sunDir.y < 0.0 ? 0.002 : 1.0;
-            float3 beam = itrpCloudBeam(light.dir, 1.0, nightAmplitude);
-            float3 cloudRadiance;
-            float cloudTransmittance;
-            float rawTransmittance;
-            color = itrpVolumeClouds(color, dir, light.dir, sunDir, beam, ambient, camera, cameraRay,
-                    vp, scale, cloudRadiance, cloudTransmittance, rawTransmittance);
+#ifdef CAUSTICA_FLAT_CLOUD_PATH
+            // This record exists for the flat layer alone: the deck's march, its light march and its
+            // reference-unit bridge are not compiled into it at all, which is what the flat mode's
+            // frame cost is made of.
+            color = itrpFlatClouds(color, dir, state, cloudLight, camera, vp);
+#else
+            float rain = saturate(worldPush.cloudWorld.w * worldPush.cloudParams.y);
+            if (cloudMode == WORLD_CLOUD_MODE_FLAT) {
+                // One slab, one cell per step: no step budget to choose and no reference-unit bridge
+                // to cross — it is shaded straight from this frame's sky.
+                color = itrpFlatClouds(color, dir, state, cloudLight, camera, vp);
+            } else if ((payload.flags & PAYLOAD_CLOUD_EXTERNAL) != 0u) {
+                // This frame's deck was marched once per 2x2 block by cloud_half.rgen; the camera segment
+                // reads that image instead of walking the deck, and the march's own aerial fade is already
+                // folded into the pair it wrote.
+                float4 deck = cloudHalfSample();
+                color = color * deck.a + deck.rgb;
+            } else {
+                float3 sunDir = state.sunDir;
+                float scale = itrpCloudUnitScale(state, sunDir, rain);
+                // The deck's ambient comes from THIS frame's sky, not from the reference atmosphere:
+                // the irradiance LUT's two hemispheres, divided by pi (irradiance to mean radiance)
+                // and by the unit bridge so the value is in the reference units the deck's own march
+                // works in. The reference atmosphere cannot do this job — it multiplies its whole term
+                // by exp(min(sunDir.y, 0) * 100), so it is already black at civil twilight while the
+                // sky the player sees is still glowing.
+                float3 ambientLow = skyIrradiance(skyIrradianceLut, float3(0.0, -1.0, 0.0)) * INV_PI / scale;
+                float3 ambientHigh = skyIrradiance(skyIrradianceLut, float3(0.0, 1.0, 0.0)) * INV_PI / scale;
+                // The detailed march (full light march, fine erosion) is drawn on the rays that can
+                // also see a celestial disc: the camera ray and specular bounces. A diffuse
+                // continuation is about to be averaged by the reconstruct anyway, and it is the bulk
+                // of the misses.
+                bool cameraRay = (payload.flags & PAYLOAD_SHOW_CELESTIAL) != 0u;
+                // The deck is lit in reference units and mapped to scene radiance by the unit bridge.
+                float nightAmplitude = sunDir.y < 0.0 ? 0.002 : 1.0;
+                float3 beam = itrpCloudBeam(cloudLight.dir, 1.0, nightAmplitude);
+                float3 cloudRadiance;
+                float cloudTransmittance;
+                float rawTransmittance;
+                color = itrpVolumeClouds(color, dir, cloudLight.dir, beam, ambientLow, ambientHigh,
+                        camera, cameraRay, vp, scale, cloudRadiance, cloudTransmittance,
+                        rawTransmittance);
+            }
+#endif
         }
 #endif
     }

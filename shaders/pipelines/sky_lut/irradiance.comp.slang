@@ -35,7 +35,13 @@ void main(uint3 tid : SV_DispatchThreadID) {
     float3 acc = float3(0.0, 0.0, 0.0);
     for (int i = 0; i < SKY_IRRADIANCE_SAMPLES; i++) {
         float3 dir = skyQuadratureDir(i, SKY_IRRADIANCE_SAMPLES);
-        acc += skyDiffuseRadiance(skyViewLut, dir, sky) * shBasis(k, dir);
+        // The aurora joins the dome here rather than inside skyDiffuseRadiance, whose other consumers
+        // (fog, rain and the render edge's sky reference) are inlined into the raygen and must not pay
+        // the curtain field's registers. This pass is the one that turns an extended emitter into
+        // irradiance, which is exactly what a snowfield under the curtains needs.
+        float3 radiance = skyDiffuseRadiance(skyViewLut, dir, sky)
+                + auroraRadiance(dir, sky) * sky.skyLightFactor;
+        acc += radiance * shBasis(k, dir);
     }
     skyIrradianceImage[int2(k, 0)] = float4(max(acc * weight, float3(0.0, 0.0, 0.0)), 1.0);
 }

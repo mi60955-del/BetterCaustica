@@ -312,12 +312,12 @@ public final class RtDeviceBringup {
         return serBackend.worldPrimaryRaygenShader;
     }
 
-    /** Pass A raygen with every volume path compiled out. */
+    /** Pass A raygen with every volume integrator compiled out; the edge fade's sky blend stays. */
     public static String worldPrimaryLeanRaygenShader() {
         return serBackend.worldPrimaryLeanRaygenShader;
     }
 
-    /** Pass B raygen with every volume path compiled out, matching the pass A twin. */
+    /** Pass B raygen with every volume integrator compiled out, matching the pass A twin. */
     public static String worldLeanRaygenShader() {
         return serBackend.worldLeanRaygenShader;
     }

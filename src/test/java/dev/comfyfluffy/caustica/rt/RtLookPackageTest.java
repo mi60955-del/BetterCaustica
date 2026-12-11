@@ -8,14 +8,15 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 
 final class RtLookPackageTest {
     private static final String VALID = """
-            {"schemaVersion":4,"id":"test","packageVersion":1,
+            {"schemaVersion":5,"id":"test","packageVersion":1,
              "exposure":{"minEv":-15,"maxEv":-2,"curve":"-2:-3,2:-2,8:0,15:1"},
              "lmt":{"resource":"lmt.bin"},
              "bloom":{"strength":0.08,"thresholdSceneLinear":1,"softKneeFraction":0.5,"radius":1,
              "levels":6},
              "lighting":{"sunIlluminanceLux":128000,"moonIlluminanceLux":5,
              "blockEmissionLuminanceCdM2":2000,"nightAirglowLuminanceCdM2":0.002,
-             "starLuminanceCdM2":10,"moonPhaseFixedFraction":0.1},
+             "starLuminanceCdM2":10,"moonDiscLuminanceCdM2":300,
+             "auroraLuminanceCdM2":30,"moonPhaseFixedFraction":0.1},
              "sky":{"sunNoonSouthTiltDegrees":30,"sunAngularRadiusDegrees":0.6,
              "moonAngularRadiusDegrees":1.5,"sunDiscHalfAngleDegrees":16.7,
              "moonDiscHalfAngleDegrees":11.31,"groundAlbedo":0.1,"horizonSoftenDegrees":15},
@@ -36,8 +37,8 @@ final class RtLookPackageTest {
 
     @Test
     void rejectsUnknownSchema() {
-        assertThrows(IllegalArgumentException.class, () -> parse(VALID.replace("\"schemaVersion\":4",
-                "\"schemaVersion\":3")));
+        assertThrows(IllegalArgumentException.class, () -> parse(VALID.replace("\"schemaVersion\":5",
+                "\"schemaVersion\":4")));
     }
 
     @Test
@@ -55,6 +56,10 @@ final class RtLookPackageTest {
         // Past a quarter turn the flash's NEE square would wrap the light's own horizon.
         assertThrows(IllegalArgumentException.class, () -> parse(
                 VALID.replace("\"flashAngularRadiusDegrees\":20", "\"flashAngularRadiusDegrees\":60")));
+        // The drawn moon must stay a finite, positive surface luminance: zero would leave a lit disc with no
+        // surface at all, and an enormous one reintroduces the white-out the value exists to avoid.
+        assertThrows(IllegalArgumentException.class, () -> parse(
+                VALID.replace("\"moonDiscLuminanceCdM2\":300", "\"moonDiscLuminanceCdM2\":0")));
     }
 
     @Test

@@ -81,11 +81,11 @@ final class RtFoliageSway {
      * so the trace of this frame sees the plants where they are now.
      */
     List<RtAccel.PreparedBlas> prepare(RtContext ctx, RtSectionTable table, float camX, float camY, float camZ,
-                                       float timeSeconds, float throwBlocks, float period, int radiusBlocks) {
+                                       double windPhase, float throwBlocks, int radiusBlocks) {
         builds.clear();
         transientScratch.clear();
         writtenSlot = -1;
-        boolean enabled = throwBlocks > 0f && period > 0f && radiusBlocks > 0;
+        boolean enabled = throwBlocks > 0f && radiusBlocks > 0;
         if (!enabled) {
             restoreAll(ctx, table);
             return builds;
@@ -99,7 +99,7 @@ final class RtFoliageSway {
         writtenSlot = slot;
 
         double radiusSquared = (double) radiusBlocks * radiusBlocks;
-        float omega = (float) (2.0 * Math.PI / period);
+        float phase = (float) windPhase;
         List<SectionGeom> slots = table.slots;
         for (int i = 0, n = slots.size(); i < n; i++) {
             SectionGeom geom = slots.get(i);
@@ -121,7 +121,7 @@ final class RtFoliageSway {
                 releaseIfIdle(ctx, geom);
                 continue;
             }
-            RtAccel.PreparedBlas op = build(ctx, table, geom, slot, timeSeconds, omega, throwBlocks);
+            RtAccel.PreparedBlas op = build(ctx, table, geom, slot, phase, throwBlocks);
             if (op != null) {
                 builds.add(op);
             }
@@ -135,7 +135,7 @@ final class RtFoliageSway {
      * every other frame is an in-place UPDATE.
      */
     private RtAccel.PreparedBlas build(RtContext ctx, RtSectionTable table, SectionGeom geom, int slot,
-                                       float timeSeconds, float omega, float throwBlocks) {
+                                       float windPhase, float throwBlocks) {
         RtSectionBuilder.FoliageBlas foliage = geom.foliage;
         float[] base = foliage.base();
         float[] sway = foliage.sway();
@@ -145,7 +145,7 @@ final class RtFoliageSway {
             scratch = new float[needed];
         }
         float[] out = scratch;
-        displace(base, sway, verts, geom.sx, geom.sz, timeSeconds * omega, throwBlocks, out);
+        displace(base, sway, verts, geom.sx, geom.sz, windPhase, throwBlocks, out);
 
         long offset = (long) slot * foliage.slotBytes();
         long vertexAddress = foliage.positions().deviceAddress + offset;

@@ -1175,7 +1175,7 @@ public void fillProbeRay(uint2 pix, uint2 dimensions) {
     float phi = u.y * 6.28318530718;
     float3 dir = float3(sinTheta * cos(phi), cosTheta, sinTheta * sin(phi));
 
-    traceRadiance(CULL_SECONDARY, probePos, 0.0, dir, 10000.0, true, 0.0, 0.0, false);
+    traceRadiance(CULL_SECONDARY, probePos, 0.0, dir, 10000.0, true, 0.0, 0.0, false, false);
     float3 radiance;
     if (payload.hitT < 0.0) {
         radiance = payloadSky();

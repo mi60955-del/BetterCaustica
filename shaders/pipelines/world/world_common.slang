@@ -101,18 +101,23 @@ public static const int PARALLAX_STYLE_SHARP = 1;
 // The world border's haze joins the height fog's medium instead of bringing its own bit: Java sets this
 // one when either is on, and every consumer that asks "is there air fog on this segment" gets both.
 public static const uint WORLD_FLAG_FOG = 1u << 7u;           // air fog: height fog + the patchy band
-public static const uint WORLD_FLAG_CLOUD = 1u << 8u;         // visible cloud layer (the marched deck)
+public static const uint WORLD_FLAG_CLOUD = 1u << 8u;         // visible cloud layer (marched or flat)
 public static const uint WORLD_FLAG_WATER_FOG = 1u << 9u;     // the water body's own in-scatter
 public static const uint WORLD_FLAG_VOLUME_SHADOW = 1u << 10u; // the water body's sun probe
 // The rain's own aerial perspective (volume.slang's rain section). Independent of WORLD_FLAG_FOG: it
 // is not the height fog dialled up, it is the aerosol a downpour carries, and it is up for exactly as
-// long as the weather is raining. The host routes such a frame to the full raygen records for the same
-// reason the edge fade needs them: the term lives in the volume path.
+// long as the weather is raining. The host keeps such a frame off the volume-free raygen records:
+// the term lives in the volume path.
 public static const uint WORLD_FLAG_RAIN_FOG = 1u << 11u;
 public static const uint WORLD_FLAG_VOLUME_DEBUG = 1u << 12u;  // write the volume debug image
+// The visible cloud deck is marched once per 2x2 block by cloud_half.rgen instead of once per camera
+// miss. Only meaningful while the marched deck is the layer (the flat sheet has no march to move), so
+// the host raises it together with WORLD_CLOUD_MODE_MARCHED and never on its own.
+public static const uint WORLD_FLAG_CLOUD_HALF = 1u << 13u;
 // The render edge's fade (volume.slang's edge section). Deliberately independent of WORLD_FLAG_FOG: the
 // fade is a blend of the finished segment toward the sky, not a medium, so it works with every volumetric
-// switch off. The host still routes such a frame to the full raygen records, whose code carries it.
+// switch off and compiles into every raygen tier, the volume-free twins included. The host's lean test
+// therefore ignores this flag.
 public static const uint WORLD_FLAG_EDGE_FADE = 1u << 16u;
 // The lens's reflection-inclusive focus: while up, the depth image the autofocus meter reads carries the
 // distance to the reflected image on every pixel whose mirror lobe is what that pixel shows, instead of
@@ -140,10 +145,16 @@ public static const uint WORLD_FLAG_RIS_SINGLE_LAYER = 1u << 23u;
 // instead of borrowing from neighbours and drawing between two history layers. Raised by
 // lights.simple-temporal-reuse; it selects a different merge inside the same raygen record.
 public static const uint WORLD_FLAG_RIS_SIMPLE_TEMPORAL = 1u << 24u;
-// Cloud mode: 0 = off, 1 = the marched cumulus deck. itrp_volume.slang reads it out of the flags, so
-// the mode travels with every other per-frame switch and the raygen records stay the only A/B seam.
+// Cloud mode, two bits: 0 = off, 1 = the marched cumulus deck, 2 = the flat vanilla-style sheet.
+// itrp_volume.slang reads it out of the flags, so the mode travels with every other per-frame switch
+// and the raygen records stay the only A/B seam.
 public static const uint WORLD_CLOUD_MODE_SHIFT = 21u;
-public static const uint WORLD_CLOUD_MODE_MASK = 1u;
+public static const uint WORLD_CLOUD_MODE_MASK = 3u;
+public static const uint WORLD_CLOUD_MODE_OFF = 0u;
+public static const uint WORLD_CLOUD_MODE_MARCHED = 1u;
+// The solid sheet: one plane, one lattice sample, no medium. Its geometry is vanilla's cloud layer,
+// which is why the mode is the cheap one — there is nothing to march.
+public static const uint WORLD_CLOUD_MODE_FLAT = 2u;
 // Direct lighting comes from the RTXDI raygen instead of this pass's own emitter RIS: the primary
 // surface's direct term is added by rtxdi.rgen.slang and the path tracer must not add it a second time.
 // Raised by rtxdi.enabled; clear (the default) leaves every existing record untouched.
@@ -153,6 +164,11 @@ public static const uint WORLD_FLAG_RTXDI_DI = 1u << 25u;
 // estimate is unchanged because every candidate is still weighted by the probability it was drawn with.
 // Mutually exclusive with WORLD_FLAG_RTXDI_DI: both own the bounce-0 direct term.
 public static const uint WORLD_FLAG_NEE_AT = 1u << 26u;
+// Diagnostic view 14: the RTXDI spatial pass replaces the frame with its own direct-light estimate
+// instead of adding it, so the picture shows exactly where RTXDI contributes radiance and where it
+// contributes none. Raised by composite.debug-view == 14; clear (the default) keeps the ordinary
+// additive composition.
+public static const uint WORLD_FLAG_RTXDI_DEBUG = 1u << 27u;
 
 // Minimal push block for the compute passes that only need to dereference the frame's WorldPush: the sky
 // LUT bakes read sun/moon/look state from the same BDA slot the trace does, so there is exactly one
@@ -226,6 +242,22 @@ public struct WorldPush {
     // x end flash NEE illuminance (lux at full intensity), y end flash quad peak luminance (cd/m²),
     // z end ambient illuminance (lux at ambientLight 1.0), w end sky box gain.
     public float4   skyLook4;
+    // x drawn full-moon surface luminance (cd/m², look.json lighting.moonDiscLuminanceCdM2). The moon is
+    // the one drawn body whose level is authored rather than derived from its illuminance: at the exposure
+    // a night frame lands on, illuminance/solid-angle puts the disc within 2% of display white, which
+    // renders the whole surface as one value. sky.rmiss's discRadiance comment owns the reasoning.
+    // y the aurora's peak green luminance (cd/m², look.json lighting.auroraLuminanceCdM2).
+    public float4   skyLook5;
+    // x = 1 while the camera's biome precipitates as SNOW and the Sky page's Aurora switch is on; 0
+    // otherwise. The host eases it across a biome boundary, and it stays 1 through clear weather (the
+    // biome's precipitation type is a property of temperature, not of the current storm), because a
+    // clear snowy night is exactly when the curtains show. The shader derives night, weather dimming
+    // and the curtains themselves from the sky state; yzw are reserved.
+    public float4   aurora;
+    // x the clear-weather rainbow's strength 0..1: the host raises it once a shower has stopped and
+    // lets it fall as the ground dries, so the bow is a memory of the rain rather than the rain itself.
+    // yzw are reserved.
+    public float4   rainbow;
     public float4   sunUv;            // vanilla sun sprite atlas rect (u0,v0,u1,v1)
     public float4   moonUv;           // vanilla current-moon-phase sprite atlas rect
     public float4   endFlashUv;       // vanilla end_flash sprite atlas rect (u0,v0,u1,v1)
@@ -290,13 +322,44 @@ public struct WorldPush {
     // the origin) and ABSOLUTE Y (the deck altitude is a world height); w the rain level.
     public float4   cloudWorld;
     // x wind speed (scales the clock the deck's drift runs on), y rain response (how strongly weather
-    // closes and thickens the deck), z the cloud-shadow look switch (0 = shadows on), w unused.
+    // closes and thickens the deck), z the cloud-shadow look switch (0 = shadows on), w the step budget
+    // of the secondary rays that cross the deck (bounce and sky rays, which the reconstruction averages).
     public float4   cloudParams;
+    // Accumulated wind displacement of the two cloud layers, in blocks, in the direction the wind field
+    // is sampled (the visible pattern travels the opposite way). The host integrates each layer's speed
+    // per frame, so moving a speed slider changes the rate and never teleports the field, and turning
+    // the rain wind direction rotates the rate rather than rephasing what has already drifted.
+    // xy the marched deck, zw the flat box layer.
+    public float4   cloudMotion;
+    // Fractional texture-space shifts that anchor the procedural fields to the world across a rebase:
+    // the trace runs in rebased XZ, so without these the whole sky pattern would jump by the distance
+    // the player walked since the last rebase. xy the shape volume, zw the detail volume; each is the
+    // world origin times that field's texels-per-block, reduced to its fraction (only the fraction
+    // matters, because the volumes wrap).
+    public float4   cloudAnchor;
+    // xy the coverage map's world anchor (its own coarse frequency), zw the flat layer's grid phase in
+    // blocks within one 12-block cell, the flat layer's equivalent of the anchors above: it slides the
+    // cell boundaries with the wind while keeping the grid itself pinned to the world.
+    public float4   cloudField;
+    // xy the deck's tower shear (tops drifting ahead of their bases), rotated by the same wind azimuth
+    // that turns cloudMotion so the lean keeps pointing downwind.
+    public float2   cloudLean;
+    // Scroll through the shape and detail volumes' height axis, in texture tiles. Drift can only move
+    // a static noise field, so this is what makes the cloud SHAPES change: the same horizontal slice
+    // is cut from a different part of the volume over time. The host integrates it against the Cloud
+    // Evolution speed, so the slider changes the rate, not the phase.
+    public float    cloudEvolve;
     // The deck's own option set.
     public float4   cloudVolume0; // base altitude (abs Y), thickness, coverage clear, coverage rain
     public float4   cloudVolume1; // density, scale, sunlight clear, sunlight rain
     public float4   cloudVolume2; // skylight, base noise scale, detail noise scale, detail strength
     public float4   cloudVolume3; // coverage noise offset, quality, rain density (0 = clear), rain scale
+    // Frame-cost dials of the two volume passes, as opposed to their look. Every lane is a budget the
+    // march spends, not a value it shades with: x the deck's march distance cap in blocks (the ray stops
+    // there even where the shell reaches further), y the empty-space step multiplier (air is crossed in
+    // this many small steps at a time), z the sky samples behind the uniform fog's horizon average, w the
+    // patchy band's march steps. Zero would collapse a march, so each has a positive floor in the config.
+    public float4   volumeCost;
     // Patchy fog band ("sea of clouds"): 0 strength = off.
     public float4   fogLayer0;    // bottom abs Y, centre abs Y (densest), falloff above centre, strength
     public float4   fogLayer1;    // patch coverage, ambient gain, sunlight gain, sunlight absorption
@@ -314,6 +377,13 @@ public struct WorldPush {
     // the sky behind the ray (see volume.slang's edge-fade section). Its distances are measured from the
     // camera, which is what makes a reflection of the far world carry the same fade the direct view does.
     public float4   edgeFade;
+    // ---- The traced LOD field's own far fade, a separate feature with the same band shape: x peak
+    // coverage 0..1 (0 = off), y the distance from the EYE at which the band begins, z the distance at
+    // which it reaches x. Only a PAYLOAD_LOD hit reads it, and the band above never does: the render
+    // distance's fade owns the traced world inside that radius, this one owns LOD terrain beyond it, and
+    // the CPU holds y at or beyond the render distance so the two never overlap. z is the cap that admits
+    // LOD sections at all, so an uncapped field — whose end DH alone decides — pushes a zero x.
+    public float4   lodFade;
     // ---- Water-volume block (the water body's own medium). x the body's single-scatter fraction
     // sigmaS/sigmaT in 0..1 (0 = the body's in-scatter is off, the same zero-when-inert invariant the
     // rest of the block keeps); y the Henyey–Greenstein g of the body's phase; z the sky term's weight,
@@ -562,6 +632,10 @@ public static const uint PAYLOAD_DIELECTRIC_ENTERING = 8u;
 // a filter instead — Fresnel from the medium the ray is already in, straight through, stack untouched, tint
 // absorbed at the crossing (see primary.rgen's dielectric interface).
 public static const uint PAYLOAD_DIELECTRIC_THIN = 1024u;
+// Set on the camera segment of a frame whose deck was marched at half resolution: the miss must read
+// cloud_half.rgen's image for this pixel instead of walking the deck itself. Every other ray keeps its
+// own march, because its direction is not this pixel's.
+public static const uint PAYLOAD_CLOUD_EXTERNAL = 8192u;
 // Set on a trace whose ONLY consumer is the guide buffers (Pass A's primary trace and every guide
 // probe). Alpha coverage then has to resolve deterministically: the diffuse-albedo guide is what
 // DLSS-RR demodulates against, and a coverage that flips per pixel per frame is a demodulation signal
@@ -573,9 +647,10 @@ public static const uint PAYLOAD_GUIDE_STABLE = 512u;
 // overlay lane and the raygen adds it once alongside this hit's shading.
 public static const uint PAYLOAD_GLINT_OVERLAY = 2048u;
 // Set by dh.rchit on a Distant Horizons rectangle hit. Those rectangles are the replacement far field
-// beyond the traced world, so the render-edge fade must not dissolve them into the sky (the fade's whole
-// job is to hide the traced world's END, and LOD terrain is what now stands there). Fog still applies: it
-// is a real medium between the eye and the hit. Set together with PAYLOAD_DIELECTRIC_THIN for LOD water.
+// beyond the traced world, so the render edge's fade must not dissolve them (the fade's whole job is to
+// hide the traced world's END, and LOD terrain is what now stands there). The LOD field has an end of its
+// own, and reads WorldPush.lodFade instead. Fog still applies to both: it is a real medium between the eye
+// and the hit. Set together with PAYLOAD_DIELECTRIC_THIN for LOD water.
 public static const uint PAYLOAD_LOD = 4096u;
 public static const uint PAYLOAD_EMISSION_SOURCE_SHIFT = 4u;
 public static const uint PAYLOAD_EMISSION_SOURCE_MASK = 7u;

@@ -1,11 +1,13 @@
-// The two volumetric terms that are NOT the air: the water body's own in-scatter and the render
-// edge's dissolve.
+// The two terms grouped with the volumetrics that are NOT the air: the water body's own in-scatter
+// and the render edge's dissolve.
 //
 // The air fog, the cloud decks and their ground shadow live in itrp_volume.slang. They were moved
 // there wholesale (see that module's header) and this file keeps only the parts that are separate
 // systems: a body of water is a participating medium the path tracer already carries in its stack
 // (medium.slang), and the render edge is not a medium at all — it is a blend of the finished
-// segment toward the sky behind it.
+// segment toward the sky behind it. That is why the edge section, unlike the rest, is not behind
+// CAUSTICA_VOLUME_PATH: it compiles into every raygen tier, the volume-free twins included, and
+// must not read fog, cloud or water state.
 import world_common;
 import world_core;
 import medium;
@@ -36,24 +38,39 @@ public float3 fogSkyRadiance(float3 rd) {
 // against the sky. This dissolves that edge: a coverage that rises from zero at edgeFade.y to
 // edgeFade.x at edgeFade.z, applied as an alpha-over toward the sky behind the ray.
 //
+// The traced Distant Horizons field has an end of its own, and a fade of its own to dissolve it
+// (WorldPush.lodFade), which only a PAYLOAD_LOD hit reads. The two are separate features with
+// separate switches and dials, and they own disjoint ranges: the render distance's fade covers the
+// traced world out to the render edge and never touches LOD terrain, while the LOD fade begins at or
+// beyond that edge and never reaches inside it.
+//
 // Not a medium: a medium scatters, so a haze built out of one both lights the view up and leaves
 // the surface untouched, which reads as fog laid over everything instead of terrain going away. The
 // coverage IS the blend weight, and there is no cost beyond the sky fetch on segments that reach it.
+// This section is compiled into every raygen tier; keep it free of fog, cloud and water state.
 //
 // Distances are measured from the EYE rather than along the segment, so a mirror, a pane of glass
 // or a refraction showing the far side carries the same fade the direct view does. A ray that
 // escapes to the sky needs no special case: fading sky toward sky is a no-op by construction.
-public float edgeFadeCoverage(float3 ro, float3 rd, float t) {
-    float peak = worldPush.edgeFade.x;
+float edgeFadeBand(float4 band, float3 ro, float3 rd, float t) {
+    float peak = band.x;
     if (peak <= 0.0) {
         return 0.0;
     }
-    float begin = worldPush.edgeFade.y;
+    float begin = band.y;
     // One block of band, so a start fraction at its clamp cannot make the smoothstep's width zero.
-    float edge = max(worldPush.edgeFade.z, begin + 1.0);
+    float edge = max(band.z, begin + 1.0);
     // The trace runs in rebased space, where the eye sits at camOffset rather than at the origin.
     float3 eyeRelative = ro + rd * t - worldPush.camOffset;
     return peak * smoothstep(begin, edge, length(eyeRelative));
+}
+
+public float edgeFadeCoverage(float3 ro, float3 rd, float t) {
+    return edgeFadeBand(worldPush.edgeFade, ro, rd, t);
+}
+
+public float lodFadeCoverage(float3 ro, float3 rd, float t) {
+    return edgeFadeBand(worldPush.lodFade, ro, rd, t);
 }
 
 public float3 edgeFadeSky(float3 rd) {

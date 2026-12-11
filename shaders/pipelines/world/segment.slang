@@ -25,6 +25,12 @@ public struct PathSegment {
     public uint seed;
     public int bounce;          // interfaces already consumed, so RR start and the bounce cap stay global
     public bool showCelestial;
+    // This segment's first opaque surface is the one the camera sees through the pixel: the camera ray
+    // itself, or the transmitted continuation of a camera-ray dielectric hit (which the guides follow).
+    // A Fresnel reflection branch is NOT one: it shows a surface the guides never describe. RTXDI's
+    // bounce-0 emitter ownership is keyed on this, so only the branch RTXDI actually shades loses its
+    // own emitter RIS.
+    public bool primarySurface;
 };
 
 public PathSegment makePathSegment(float3 ro, float3 rd, float3 throughput, MediumStack medium,
@@ -40,6 +46,7 @@ public PathSegment makePathSegment(float3 ro, float3 rd, float3 throughput, Medi
     s.seed = seed;
     s.bounce = bounce;
     s.showCelestial = showCelestial;
+    s.primarySurface = false;
     return s;
 }
 // field is a uint, so Std430DataLayout gives this an exact 48-byte stride.
@@ -63,6 +70,11 @@ public static const uint PATH_NO_NEXT = 0xffffffffu;
 // either Fresnel branch. The indirect pass accumulates on top of the stored value instead of
 // overwriting it. bit11 is free — bounce occupies 0..3, showCelestial 8, the water marks 9..10.
 public static const uint PATH_PREFIX_IN_IMAGE = 1u << 11u;
+
+// Set on a record whose first opaque hit is the camera-visible surface (see PathSegment.primarySurface).
+// The indirect pass suppresses its bounce-0 emitter RIS only for records carrying this bit while RTXDI
+// owns that term.
+public static const uint PATH_PRIMARY_SURFACE = 1u << 12u;
 
 public float2 octEncode(float3 direction) {
     float3 n = direction / max(abs(direction.x) + abs(direction.y) + abs(direction.z), 1.0e-20);
@@ -125,7 +137,8 @@ public PackedPathSegment packPathSegment(PathSegment seg, uint nextRecord) {
     p.pathFlags = (uint(seg.bounce) & 15u)
             | (seg.showCelestial ? 1u << 8u : 0u)
             | (seg.medium.current.water ? 1u << 9u : 0u)
-            | (seg.medium.outer.water ? 1u << 10u : 0u);
+            | (seg.medium.outer.water ? 1u << 10u : 0u)
+            | (seg.primarySurface ? PATH_PRIMARY_SURFACE : 0u);
     p.nextRecord = nextRecord;
     return p;
 }
@@ -151,9 +164,11 @@ public PathSegment unpackPathSegment(PackedPathSegment p) {
     medium.current = current;
     medium.outer = outer;
     float2 cone = unpackHalf2(p.rayCone);
-    return makePathSegment(p.ro, octDecode(unpackUnorm16x2(p.rd)),
+    PathSegment seg = makePathSegment(p.ro, octDecode(unpackUnorm16x2(p.rd)),
             unpackRgb9e5(p.throughput), medium, cone.x, cone.y, p.seed,
             int(p.pathFlags & 15u), (p.pathFlags & (1u << 8u)) != 0u);
+    seg.primarySurface = (p.pathFlags & PATH_PRIMARY_SURFACE) != 0u;
+    return seg;
 }
 
 // Walk only the visually-primary dielectric chain. The terminal non-dielectric/miss trace is repeated

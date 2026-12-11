@@ -45,6 +45,7 @@ abstract class GenerateRtBindings extends DefaultTask {
                     ITRP_VOLUME_DETAIL_NOISE: "itrpVolumeDetailNoise",
                     FOCUS_DEPTH_PREV: "focusDepthPrev", FOCUS_DEPTH_CUR: "focusDepthCur",
                     INDIRECT_HALF: "indirectHalf", INDIRECT_HALF_DEPTH: "indirectHalfDepth",
+                    CLOUD_HALF: "cloudHalf",
                     ENTITY_ALBEDO: "entityAlbedoTex", MATERIAL_SURFACE0: "materialSurface0Tex",
                     MATERIAL_NORMAL_AO: "materialNormalAoTex", MATERIAL_SURFACE1: "materialSurface1Tex"]],
             [prefix: "DISPLAY", source: "pipelines/display/main.comp.slang", resources: [
@@ -172,7 +173,7 @@ abstract class GenerateRtBindings extends DefaultTask {
                                "RESERVOIR_SAMPLE_PREV", "RESERVOIR_SAMPLE_CUR",
                                "RESERVOIR_BACKUP_PREV", "RESERVOIR_BACKUP_CUR",
                                "RESERVOIR_BACKUP_SAMPLE_PREV", "RESERVOIR_BACKUP_SAMPLE_CUR",
-                               "VOLUME_DEBUG", "INDIRECT_HALF", "INDIRECT_HALF_DEPTH"]
+                               "VOLUME_DEBUG", "INDIRECT_HALF", "INDIRECT_HALF_DEPTH", "CLOUD_HALF"]
                 }
                 def samplers = ordinary.findAll { suffix, ignored -> suffix != "TLAS" && !storageImages.containsKey(suffix) }
                 constants.WORLD_GUIDE_COUNT = guides.size()

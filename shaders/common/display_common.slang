@@ -118,6 +118,13 @@ public struct DisplayPush {
     // flare image is only written by the lens pass, so with the effect off its contents are whatever was
     // last there (or uninitialised), and a multiply would not be enough to keep that out of the frame.
     public float lensStrength;
+    // Rain on the camera: the drop field's density 0..1 (held while the lens dries, so no new drop
+    // is born during the fade), the field's own clock (frozen while drying), and the fade that dries
+    // the whole field out with the glass. 0 density or 0 fade skips the pass.
+    public float dropletStrength;
+    public float dropletTime;
+    public float dropletFade;
+    public float dropletDryTime;   // seconds since this glass began drying; the slide advances at 65%
 };
 
 // One dispatch of the lens chain, reduced from the full-resolution exposed image to the field of light

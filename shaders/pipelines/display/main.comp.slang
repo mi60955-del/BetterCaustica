@@ -64,11 +64,142 @@ float3 sampleLensFlare(int2 outputPixel, uint outputWidth, uint outputHeight) {
     return max(flareImage.SampleLevel(uv, 0.0).rgb, float3(0.0)) * pc.lensStrength;
 }
 
+static const float3 BT709_LUMA = float3(0.2126, 0.7152, 0.0722);
+
+// ---- Rain on the camera ---------------------------------------------------------------------------
+//
+// The eye is standing in the weather, so the nearest water is the film on its lens. Two falling layers
+// and a static mist make a drop mask in screen pixels: each falling cell owns one drop sliding down
+// with a thin trail where it came from, and each mist cell owns a small bead that breathes slowly.
+// The scene is then refract sampling the image through the mask's gradient -- the drop head's centre
+// has no gradient (so it shows the scene straight through), the rim bends hardest, and a trail pulls
+// the image along the fall direction. That gradient is why a head cannot spiral: every displacement
+// points radially away from the point where the mask peaks, and vanishes on it. The displaced samples
+// are pre-exposure scene-linear, so the refracted light is exposed and tone-mapped with the frame.
+
+static const float DROPLET_LAYER_CELLS = 12.0;    // falling lattice: columns per frame height
+static const float DROPLET_LAYER_ROWS = 2.2;      // rows per frame height
+static const float DROPLET_LAYER_RADIUS = 52.0;   // head radius = frameHeight / this
+static const float DROPLET_LAYER_DENSITY = 0.45;  // share of falling cells carrying a drop at full weather
+static const float DROPLET_LAYER2_DENSITY = 0.28;
+static const float DROPLET_STATIC_CELLS = 26.0;   // mist lattice: cells per frame height
+static const float DROPLET_STATIC_DENSITY = 0.12;
+static const float DROPLET_WARP = 0.055;          // frameHeight fraction the mask gradient may move a sample
+static const float DROPLET_WARP_LIMIT = 0.012;
+static const float DROPLET_TRAIL = 0.35;          // trail mask amplitude, relative to the head
+static const float DROPLET_TRAIL_LENGTH = 2.6;    // trail length in head radii
+static const float DROPLET_ABSORB = 0.10;         // share of the scene a drop's own water removes
+static const float DROPLET_LAYER_SPEED = 0.104;   // cycles per second; the field's whole pace
+static const float DROPLET_LAYER2_SPEED = 0.195;
+static const float DROPLET_DRY_SLOWDOWN = 0.65;   // drying drops slide 35% slower
+
+uint dropletHash(uint value) {
+    value = value * 747796405u + 2891336453u;
+    uint word = ((value >> ((value >> 28u) + 4u)) ^ value) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+float dropletUnit(uint value) {
+    return float(dropletHash(value) >> 8u) * (1.0 / 16777216.0);
+}
+
+/**
+ * One falling layer: a drop per cell, cycling down the cell with a fade at each end, plus a tapering
+ * trail above it. {@code radiusDiv} is the head radius as a divisor of the frame height, so the field
+ * scales with the resolution rather than with the cell.
+ */
+float dropletFalling(float2 pixel, float frameHeight, float time, float dryTime, float cells,
+                     float rows, float radiusDiv, float density, float speed, uint salt) {
+    float cellW = frameHeight / cells;
+    float cellH = frameHeight / rows;
+    float2 grid = pixel / float2(cellW, cellH);
+    int2 cellId = int2(floor(grid));
+    float2 local = grid - float2(cellId);
+    uint h = uint(cellId.x) * 2654435761u + uint(cellId.y) * 2246822519u + salt * 3266489917u;
+    float h0 = dropletUnit(h + 1u);
+    float h1 = dropletUnit(h + 2u);
+    float h2 = dropletUnit(h + 3u);
+    float h3 = dropletUnit(h + 4u);
+    float alive = smoothstep(h0, h0 + 0.15, density);
+    float phase = time * speed * (0.75 + 0.5 * h1) + h2;
+    float rawCycle = frac(phase);
+    // The drying glass advances the slide from where it froze, but a drop that reaches the bottom
+    // of its cell leaves instead of wrapping around: a lens that is drying must not seed new drops.
+    float cycle = rawCycle + dryTime * speed * (0.75 + 0.5 * h1) * DROPLET_DRY_SLOWDOWN;
+    float expired = cycle >= 1.0 ? 0.0 : 1.0;
+    cycle = min(cycle, 1.0);
+    float2 centre = float2(0.25 + 0.5 * h3, 0.92 - 0.84 * cycle);
+    float fade = smoothstep(0.0, 0.10, cycle) * (1.0 - smoothstep(0.86, 1.0, cycle));
+    float2 d = (local - centre) * float2(cellW, cellH);
+    float radius = frameHeight / radiusDiv * (0.7 + 0.6 * h1);
+    float drop = 1.0 - smoothstep(0.35 * radius, radius, length(d));
+    float above = d.y;
+    float width = radius * (0.30 + 0.25 * h3) * (0.35 + 0.65 * saturate(
+            1.0 - above / (radius * DROPLET_TRAIL_LENGTH * 1.5)));
+    float trail = smoothstep(width, 0.0, abs(d.x))
+            * smoothstep(0.0, radius * 0.5, above)
+            * (1.0 - smoothstep(radius, radius * DROPLET_TRAIL_LENGTH, above))
+            * DROPLET_TRAIL;
+    return max(drop, trail) * fade * alive * expired;
+}
+
+/** The fine mist: one small, slowly breathing bead per cell. */
+float dropletStatic(float2 pixel, float frameHeight, float time) {
+    float cell = frameHeight / DROPLET_STATIC_CELLS;
+    float2 grid = pixel / cell;
+    int2 cellId = int2(floor(grid));
+    float2 local = grid - float2(cellId) - 0.5;
+    uint h = uint(cellId.x) * 2654435761u + uint(cellId.y) * 2246822519u + 83u * 3266489917u;
+    float h0 = dropletUnit(h + 1u);
+    float h1 = dropletUnit(h + 2u);
+    float h2 = dropletUnit(h + 3u);
+    float h3 = dropletUnit(h + 4u);
+    float alive = smoothstep(h0, h0 + 0.15, DROPLET_STATIC_DENSITY);
+    float2 position = float2((h1 - 0.5) * 0.55, (h2 - 0.5) * 0.55);
+    float radius = 0.16 + 0.14 * h1;
+    float drop = 1.0 - smoothstep(0.3 * radius, radius, length(local - position));
+    float breathe = 0.6 + 0.4 * sin(time * (0.2 + 0.4 * h3) + h0 * 6.2831853);
+    return drop * breathe * alive;
+}
+
+/** Union of both falling layers and the mist, 0..1. */
+float rainDropMask(float2 pixel, float frameHeight, float time, float dryTime, float strength) {
+    float falling = dropletFalling(pixel, frameHeight, time, dryTime, DROPLET_LAYER_CELLS,
+            DROPLET_LAYER_ROWS, DROPLET_LAYER_RADIUS, DROPLET_LAYER_DENSITY * strength,
+            DROPLET_LAYER_SPEED, 11u);
+    float fine = dropletFalling(pixel, frameHeight, time, dryTime, DROPLET_LAYER_CELLS * 1.9,
+            DROPLET_LAYER_ROWS * 1.9, DROPLET_LAYER_RADIUS * 1.9,
+            DROPLET_LAYER2_DENSITY * strength, DROPLET_LAYER2_SPEED, 47u);
+    float mist = dropletStatic(pixel, frameHeight, time);
+    return max(max(falling, fine), mist * strength);
+}
+
+/** Bilinear fetch of the scene-linear image at a pixel offset; clamped, since a drop can look outside. */
+float3 sampleSceneOffset(int2 pixel, int2 size, float2 offset) {
+    float2 p = float2(pixel) + offset;
+    float2 base = floor(p);
+    float2 f = p - base;
+    int2 lo = clamp(int2(base), int2(0), size - 1);
+    int2 hi = clamp(int2(base) + 1, int2(0), size - 1);
+    float3 c00 = rtImage[int2(lo.x, lo.y)].rgb;
+    float3 c10 = rtImage[int2(hi.x, lo.y)].rgb;
+    float3 c01 = rtImage[int2(lo.x, hi.y)].rgb;
+    float3 c11 = rtImage[int2(hi.x, hi.y)].rgb;
+    return lerp(lerp(c00, c10, f.x), lerp(c01, c11, f.x), f.y);
+}
+
+/** The scene refracted through the drop mask's gradient, with a slight chromatic fringe. */
+float3 rainRefracted(int2 pixel, int2 size, float2 offset) {
+    return float3(
+            sampleSceneOffset(pixel, size, offset * 1.03).r,
+            sampleSceneOffset(pixel, size, offset).g,
+            sampleSceneOffset(pixel, size, offset * 0.97).b);
+}
+
 // Artistic gamma after the view/display transform. Apply the curve to display luminance and scale
 // RGB uniformly instead of exponentiating each channel: this lifts shadows/midtones without pulling
 // chromaticities toward white. The uniform scale is limited at the display boundary so saturated
 // colors preserve their channel ratios instead of clipping individual channels.
-static const float3 BT709_LUMA = float3(0.2126, 0.7152, 0.0722);
 static const float3 BT2020_LUMA = float3(0.2627, 0.6780, 0.0593);
 
 float3 luminanceGamma(float3 linearDisplayColor, float3 lumaCoefficients) {
@@ -295,6 +426,30 @@ void main(uint3 dispatchId : SV_DispatchThreadID) {
     }
 
     float4 rt = rtImage[pix];
+    // Rain on the lens refracts the scene before exposure: the drop mask's gradient moves the sample,
+    // not the mapping, so the refracted light is scene light like the pixels around it.
+    if (pc.dropletStrength > 0.0 && pc.dropletFade > 0.0) {
+        float frameHeight = float(h);
+        float edge = frameHeight * 0.002;
+        float2 pixel = float2(pix);
+        float mask = rainDropMask(pixel, frameHeight, pc.dropletTime, pc.dropletDryTime,
+                pc.dropletStrength);
+        float maskX = rainDropMask(pixel + float2(edge, 0.0), frameHeight, pc.dropletTime,
+                pc.dropletDryTime, pc.dropletStrength);
+        float maskY = rainDropMask(pixel + float2(0.0, edge), frameHeight, pc.dropletTime,
+                pc.dropletDryTime, pc.dropletStrength);
+        float2 offset = -float2(maskX - mask, maskY - mask) / edge * frameHeight * DROPLET_WARP;
+        float limit = frameHeight * DROPLET_WARP_LIMIT;
+        float magnitude = length(offset);
+        offset *= magnitude > limit ? limit / max(magnitude, 1.0e-6) : 1.0;
+        // The drop's own surface reflects a little of the scene away; that loss is what makes a head
+        // read as water against a smooth sky instead of vanishing into it. The fade is the drying
+        // glass: with the field's clock frozen, the beads left on it dim in place and nothing new
+        // arrives to replace them.
+        float3 refracted = rainRefracted(pix, int2(int(w), int(h)), offset)
+                * (1.0 - DROPLET_ABSORB * mask);
+        rt.rgb = lerp(rt.rgb, refracted, pc.dropletFade);
+    }
     float exposure = max(exposureImage[int2(0, 0)], 0.0);
     float3 exposedAcesCg = max(rt.rgb * exposure, float3(0.0));
     exposedAcesCg += sampleBloom(pix, w, h) * max(pc.bloomStrength, 0.0);

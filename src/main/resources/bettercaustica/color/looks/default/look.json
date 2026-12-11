@@ -1,7 +1,7 @@
 {
-  "schemaVersion": 4,
+  "schemaVersion": 5,
   "id": "default",
-  "packageVersion": 5,
+  "packageVersion": 7,
   "exposure": {
     "minEv": -15.0,
     "maxEv": -2.0,
@@ -23,6 +23,8 @@
     "blockEmissionLuminanceCdM2": 2000.0,
     "nightAirglowLuminanceCdM2": 0.002,
     "starLuminanceCdM2": 10.0,
+    "moonDiscLuminanceCdM2": 300.0,
+    "auroraLuminanceCdM2": 30.0,
     "moonPhaseFixedFraction": 0.1
   },
   "sky": {

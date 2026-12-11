@@ -280,13 +280,14 @@ public final class RtTerrain {
     /**
      * Bend this frame's plants and hand back the acceleration-structure operations that put them in the
      * traced scene. Must run before the frame's TLAS is prepared, since it rewrites the instance addresses
-     * the TLAS copies.
+     * the TLAS copies. {@code windPhase} is the sway's accumulated angle in radians, so the caller can
+     * change the period (a storm's longer swing) without moving any plant's phase; {@code throwBlocks}
+     * is the peak tip throw for a fully weighted vertex.
      */
     public List<RtAccel.PreparedBlas> prepareFoliageSway(RtContext ctx, float camX, float camY, float camZ,
-                                                        float timeSeconds) {
-        List<RtAccel.PreparedBlas> builds = foliageSway.prepare(ctx, table, camX, camY, camZ, timeSeconds,
-                CausticaConfig.Rt.Foliage.swayThrow(), CausticaConfig.Rt.Foliage.SWAY_PERIOD.value(),
-                CausticaConfig.Rt.Foliage.SWAY_RADIUS.value());
+                                                        double windPhase, float throwBlocks) {
+        List<RtAccel.PreparedBlas> builds = foliageSway.prepare(ctx, table, camX, camY, camZ, windPhase,
+                throwBlocks, CausticaConfig.Rt.Foliage.SWAY_RADIUS.value());
         // The ring slots a hit shader reads its motion vector from were just repointed in the mapped table.
         table.flushWrites();
         return builds;

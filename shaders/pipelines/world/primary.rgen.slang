@@ -59,8 +59,8 @@ void writeVolumeDebug(int2 pix, float3 ro, float3 rd, float t, uint seed) {
     itrpFogLayer(ro, rd, t, fogT, insc, debugSeed);
     float cloudDensity = 0.0;
     float cloudShadow = 1.0;
-    uint cloudMode = (worldPush.flags >> WORLD_CLOUD_MODE_SHIFT) & WORLD_CLOUD_MODE_MASK;
-    if (cloudMode != 0u) {
+    uint cloudMode = itrpCloudMode(worldPush);
+    if (cloudMode != WORLD_CLOUD_MODE_OFF) {
         cloudDensity = itrpVolumeDensityAt(worldPush, ro, rd);
     }
     if ((worldPush.flags & WORLD_FLAG_CLOUD_SHADOW) != 0u && celestialLight.halfAngle > 0.0) {
@@ -107,7 +107,7 @@ public PathSegment tracePrimary(PathSegment seg,
                                                rayConeWidth, rayConeSpread, seed, bounce,
                                                showCelestial);
         traceRadiance(CULL_PRIMARY, ro, 0.0, rd, 10000.0,
-                      showCelestial, rayConeWidth, rayConeSpread, true);
+                      showCelestial, rayConeWidth, rayConeSpread, true, false);
 
         // The volume debug image rides on the camera ray's own trace, before the guide probes below
         // overwrite the payload's hit distance.
@@ -178,17 +178,21 @@ public PathSegment tracePrimary(PathSegment seg,
                 // mid-grey by how much of it isn't: RR demodulates against gv_albedo, and neither the fog in
                 // front nor the render edge's fade dissolving the surface is that surface's albedo, so
                 // leaving the surface's value there would brighten dark surfaces and darken bright ones
-                // wherever either sits in front. Guarded so a frame with both off keeps the plain write.
-                if (CAUSTICA_VOLUME_PATH && (fogOn || edgeFadeOn)) {
-                    float airT = fogOn ? luminance(itrpFogTransmittance(ro, rd, payload.hitT)) : 1.0;
-                    // LOD hits skip the fade term exactly like the radiance path does (see PAYLOAD_LOD):
-                    // the cell is the real far field, not a dissolve-in-progress.
-                    float coverage = edgeFadeOn && (payload.flags & PAYLOAD_LOD) == 0u
-                            ? edgeFadeCoverage(ro, rd, payload.hitT) : 0.0;
-                    float awayFromSurface = 1.0 - airT * (1.0 - coverage);
-                    if (awayFromSurface > 0.0) {
-                        gv_albedo = lerp(gv_albedo, float3(0.5, 0.5, 0.5), awayFromSurface);
-                    }
+                // wherever either sits in front. With both off awayFromSurface is exactly zero and the
+                // plain write stands. The fade compiles into every raygen tier, so only the fog term
+                // sits behind the volume switch.
+                float airT = 1.0;
+                if (CAUSTICA_VOLUME_PATH && fogOn) {
+                    airT = luminance(itrpFogTransmittance(ro, rd, payload.hitT));
+                }
+                // A LOD hit reads the LOD fade and never the render distance's, exactly like the radiance
+                // path does (see PAYLOAD_LOD): the two own disjoint ranges.
+                float coverage = (payload.flags & PAYLOAD_LOD) != 0u
+                        ? lodFadeCoverage(ro, rd, payload.hitT)
+                        : (edgeFadeOn ? edgeFadeCoverage(ro, rd, payload.hitT) : 0.0);
+                float awayFromSurface = 1.0 - airT * (1.0 - coverage);
+                if (awayFromSurface > 0.0) {
+                    gv_albedo = lerp(gv_albedo, float3(0.5, 0.5, 0.5), awayFromSurface);
                 }
                 // The shafts deliberately do NOT join this blend. Their term is high-frequency by
                 // construction — it is gated on the shadow structure along the ray — so writing it
@@ -379,6 +383,9 @@ public PathSegment tracePrimary(PathSegment seg,
                     deferredDir, throughput * (1.0 - F) * thinTint, transmittedMedium,
                     rayConeWidth, rayConeSpread, seed, bounce + 1,
                     true);
+            // The transmitted continuation is the branch the guides resolve through, so its first
+            // opaque surface is the camera-visible one (see PathSegment.primarySurface).
+            deferred.primarySurface = true;
             queue[splitRecord] = packPathSegment(deferred, PATH_NO_NEXT);
             nextRecord = splitRecord;
             float3 reflectedDir = waveNormal ? waterReflectedDir(rd, n, geometricNormal) : reflect(rd, n);
@@ -508,6 +515,9 @@ void tracePrimaryPixel() {
     bool prefixInImage;
     PathSegment terminal = tracePrimary(
             current, queue, splitRecord, pix, volumeDebugOn, false, prefixInImage, nextRecord);
+    // Only a bounce-0 terminal is the camera ray's own surface. A branch returned with bounce 1 is a
+    // Fresnel reflection off the first interface, which the guides never describe.
+    terminal.primarySurface = terminal.bounce == 0;
     PackedPathSegment packedTerminal = packPathSegment(terminal, nextRecord);
     if (prefixInImage) {
         packedTerminal.pathFlags |= PATH_PREFIX_IN_IMAGE;

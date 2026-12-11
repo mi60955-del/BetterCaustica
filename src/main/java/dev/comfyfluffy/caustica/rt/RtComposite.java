@@ -152,6 +152,25 @@ public final class RtComposite {
     private static final float RAIN_FALL_SPEED = 14.0f;
     /** Below this rain level the field is empty: vanilla's own weather is invisible there too. */
     private static final float RAIN_MIN_LEVEL = 0.01f;
+    /**
+     * How much a storm adds on top of the player's wind dials: foliage swings twice as far and takes
+     * 75% longer per swing, the sea grows taller and its clock slows. Eased through
+     * {@link #STORM_WIND_FADE_SECONDS}, so a shower arrives as a rising wind rather than a jump.
+     */
+    private static final float STORM_WIND_FADE_SECONDS = 2.0f;
+    private static final float STORM_SWAY_STRENGTH_GAIN = 1.0f;
+    private static final float STORM_SWAY_PERIOD_GAIN = 0.75f;
+    private static final float STORM_WAVE_HEIGHT_GAIN = 1.0f;
+    private static final float STORM_WAVE_SPEED_GAIN = 0.3f;
+    /** Seconds the camera lens takes to take on the weather, and to dry once the rain has left it. */
+    private static final float LENS_WETTING_SECONDS = 1.5f;
+    private static final float LENS_DRYING_SECONDS = 3.0f;
+    /**
+     * Seconds the aurora takes to reach a new biome's state. The biome's precipitation type is discrete,
+     * so without this the curtains would snap on at a chunk boundary; a couple of seconds reads as the
+     * sky settling rather than as a switch.
+     */
+    private static final float AURORA_FADE_SECONDS = 2.0f;
     /** Ceiling on the drop count, so an out-of-range density in the TOML cannot run away with the draw. */
     private static final int RAIN_MAX_DROPS = 12000;
 
@@ -171,10 +190,17 @@ public final class RtComposite {
         return CausticaConfig.Rt.Composite.WATER_WAVES.value();
     }
 
-    // Period of the shared animation clock the puddles, clouds, fog and foliage wobble on. The water wave
-    // field does not read it: its per-band phases are reduced from an unwrapped double clock, so this wrap
-    // only has to sit far enough out that no session ever reaches the seam.
+    // Wrap for the cloud/fog and the foliage float clocks. The water wave field reads neither: its
+    // per-band phases are reduced from an unwrapped double clock, so this wrap only has to sit far
+    // enough out that no session ever reaches the seam.
     private static final double CLOUD_CLOCK_WRAP = 1.0e6;
+    /**
+     * How many tiles of the cloud noise volume the shape evolution scrolls through per second at 100%.
+     * The shape volume's largest features span about a ninth of a tile, so one tile per five minutes
+     * reshapes the bodies on a half-minute timescale and the fine detail faster — the pace of cumulus
+     * growing and tearing. The multiplier lets a player freeze the shapes or race them.
+     */
+    private static final double CLOUD_EVOLUTION_TILES_PER_SECOND = 1.0 / 300.0;
     // Puddle cells repeat every 4096 blocks, which is what makes this reduction invisible; the wave field
     // used to share it and no longer does.
     private static final int PUDDLE_ANCHOR_MASK = 4095;
@@ -239,16 +265,42 @@ public final class RtComposite {
     private static final int RAYGEN_MONOLITHIC_LEAN_NO_PROBE = 21;
     private static final int RAYGEN_MONOLITHIC_LEAN_FAST = 22;
     /**
+     * The flat cloud layer's passes: the same tiers as {@link #RAYGEN_PRIMARY} and its no-march twin,
+     * built with {@code CAUSTICA_FLAT_CLOUD_PATH}. The deck's march, its cone-sampled light march and
+     * its reference-unit atmosphere are compiled out of them, so a flat frame carries neither their
+     * registers nor the sky miss that draws them. They have no SER twins: the layer is a single slab
+     * crossing with nothing for the reorder extension to group.
+     */
+    private static final int RAYGEN_PRIMARY_FLAT = 23;
+    private static final int RAYGEN_INDIRECT_FLAT = 24;
+    private static final int RAYGEN_PRIMARY_FLAT_NO_MARCH = 25;
+    private static final int RAYGEN_INDIRECT_FLAT_NO_MARCH = 26;
+    private static final int RAYGEN_MONOLITHIC_FLAT = 27;
+    /**
+     * The flat layer's tier for a frame whose other volume features and whose probe grid / ReSTIR
+     * reservoirs are off: the flat twin of {@link #RAYGEN_PRIMARY_LEAN}, and the record a flat frame
+     * actually wants. Every inert path it leaves out is registers the raygen keeps for its whole life,
+     * which is most of what a cloud layer costs a frame on a 6 GB laptop.
+     */
+    private static final int RAYGEN_PRIMARY_FLAT_FAST = 28;
+    private static final int RAYGEN_INDIRECT_FLAT_FAST = 29;
+    private static final int RAYGEN_MONOLITHIC_FLAT_FAST = 30;
+    /**
+     * The marched cloud deck at half resolution, dispatched between Pass A and Pass B so the sky miss
+     * sees a finished image when the indirect trace reaches the camera segment.
+     */
+    private static final int RAYGEN_CLOUD_HALF = 31;
+    /**
      * RTXDI's direct lighting, dispatched after the indirect trace and before the composite. It is
      * appended last because its record only exists in builds that vendored the RTXDI shader library;
      * a build without it leaves this index out of the array instead of shifting the others.
      */
-    private static final int RAYGEN_RTXDI_DI = 23;
+    private static final int RAYGEN_RTXDI_DI = 32;
     /**
      * RTXDI's spatial resampling and shading, a second dispatch because it reads the neighbours' temporal
      * reservoirs and must observe the whole first pass.
      */
-    private static final int RAYGEN_RTXDI_SPATIAL = 24;
+    private static final int RAYGEN_RTXDI_SPATIAL = 33;
     /** Mirrors WORLD_FLAG_RTXDI_DI in world_common.slang: direct light comes from the RTXDI pass. */
     private static final int WORLD_FLAG_RTXDI_DI = 1 << 25;
     /**
@@ -256,6 +308,13 @@ public final class RtComposite {
      * baked adaptive distributions. Exclusive with {@link #WORLD_FLAG_RTXDI_DI}, which owns the same term.
      */
     private static final int WORLD_FLAG_NEE_AT = 1 << 26;
+    /** Mirrors WORLD_FLAG_RTXDI_DEBUG: the RTXDI spatial pass replaces the frame with its own estimate. */
+    private static final int WORLD_FLAG_RTXDI_DEBUG = 1 << 27;
+    /**
+     * Mirrors WORLD_FLAG_CLOUD_HALF in world_common.slang: the marched deck is walked once per 2x2 block
+     * by {@link #RAYGEN_CLOUD_HALF} and read back by the sky miss on the camera segment.
+     */
+    private static final int WORLD_FLAG_CLOUD_HALF = 1 << 13;
     /** RTXDI's neighbour table length; the shader masks its sequence index with {@code count - 1}. */
     private static final int RTXDI_NEIGHBOR_OFFSET_COUNT = 8192;
     /** R2 sequence's first step: 1/1.3247179572447, the plastic number's inverse. */
@@ -264,7 +323,7 @@ public final class RtComposite {
     private static final int WORLD_FLAG_EDGE_FADE = 1 << 16;
     /** The focus meter's depth image carries reflected-image distances, not the reflector's own. */
     private static final int WORLD_FLAG_DOF_REFLECTION = 1 << 17;
-    /** Cloud mode: 0 off, 1 the marched deck. Mirrors WORLD_CLOUD_MODE_* in world_common.slang. */
+    /** Cloud mode: 0 off, 1 the marched deck, 2 the flat sheet. Mirrors WORLD_CLOUD_* in world_common.slang. */
     private static final int WORLD_CLOUD_MODE_SHIFT = 21;
     /**
      * Path-continuation Russian roulette kill switch, mirroring WORLD_FLAG_RR_DISABLED in
@@ -283,6 +342,12 @@ public final class RtComposite {
     // Debug views the primary raygen fills the volume debug image for; one channel per view.
     private static final int DEBUG_VIEW_VOLUME_FIRST = 10;
     private static final int DEBUG_VIEW_VOLUME_LAST = 13;
+    /**
+     * Debug view 14: RTXDI's direct-light estimate alone. The world flag makes the spatial pass replace
+     * outImage with its radiance, and this view bypasses the debug-present pass so the ordinary display
+     * chain presents that image instead of a guide buffer.
+     */
+    private static final int DEBUG_VIEW_RTXDI = 14;
     // The versioned look package owns every photometric anchor and the sky geometry. Its sun illuminance is the
     // photometric solar constant at the top of the atmosphere; the shader's transmittance LUT brings that
     // to ~117,000 lux under a zenith sun and reddens/dims it through sunset, and because world.rmiss tints
@@ -346,6 +411,10 @@ public final class RtComposite {
     private static final int PUSH_RING = 6;
     private PushSlot[] pushRing;
     private int pushSlot;
+    // The cloud layer and the pass-A record last written to the log, so the pairing is reported once
+    // per change: switching the mode is the one thing a player cannot check from the frame itself.
+    private int loggedCloudMode = -1;
+    private int loggedPrimaryRaygen = -1;
     private RtDisplayPipeline displayPipeline;
     private RtSharpenPipeline sharpenPipeline;
     private RtDofPostPipeline dofPostPipeline;
@@ -508,6 +577,12 @@ public final class RtComposite {
      * either way and an unbound slot is an undefined-descriptor device fault.
      */
     private RtImage[] indirectHalfImages = new RtImage[0];
+    /**
+     * The marched cloud deck at half the render size: rgb the deck's own radiance, alpha its
+     * transmittance. Allocated on every frame for the same reason the pair above is — binding 30 is part
+     * of the descriptor layout either way.
+     */
+    private RtImage cloudHalfImage;
     private int reservoirWrite;
     /**
      * RTXDI's DI reservoir store: three arrays of packed reservoirs that rotate once per traced frame, so
@@ -604,13 +679,49 @@ public final class RtComposite {
     // The rain level pushed last frame, so WorldPush.weather can carry both ends of the transition
     // instead of forcing the shaders to diff against a history they do not have.
     private float previousRainLevel;
+    // Eased wetness of the camera lens 0..1: fills while the eye is in the rain and dries after it,
+    // so the drop field arrives and leaves as droplets thinning rather than as a switch.
+    private float lensWetness;
+    // The drop field's density and its own clock, both held while the lens dries: existing drops
+    // stop moving and fade out with lensWetness instead of the field spawning new ones.
+    private float lensDensity;
+    private double lensClockSeconds;
+    // Seconds spent drying since the rain left the lens; drives the slowed slide of the leftovers.
+    private double lensDrySeconds;
+    // The rainbow strength of the previous frame, so its comings and goings reach the log once each.
+    private float loggedRainbow;
     // Accumulated rain soak 0..1: fills while it rains, dries slowly after. Pushed as the weather's share
     // of surface wetness, so a shower keeps the ground dark and puddled through its gaps.
     private float rainSoak;
+    // Eased share of the aurora's on/off state: 0 outside a snowy biome or with the switch off, 1 inside
+    // one. Easing across the biome boundary is the whole reason it is a float rather than a boolean.
+    private float auroraGain;
     // Accumulated wave clock (s) and the timestamp it was last advanced from. Accumulating is what lets
     // the speed control change the rate without jumping the phase to a different wall-clock multiple. It
     // is a double and never wraps: only each band's reduced share of it reaches the shader.
     private double waterWaveClock;
+    // Clouds/fog and foliage each accumulate their own seconds, so the time warp can race one without the
+    // other. Both are doubles like the wave clock and only their wrapped float share is pushed.
+    private double cloudClockSeconds;
+    // Accumulated wind displacement of the cloud layers, in blocks, in the direction the noise field is
+    // sampled. Each layer integrates its own speed, so a slider move changes the rate and never
+    // teleports a cloud; the azimuth rotates the rate, so turning the wind re-aims what comes next.
+    private double cloudDeckDriftX;
+    private double cloudDeckDriftZ;
+    private double cloudFlatDriftX;
+    private double cloudFlatDriftZ;
+    // Scroll through the shape/detail volumes' height axis, in texture tiles. Only a moving slice
+    // changes the cloud shapes; integrated against the evolution speed so the slider is continuous.
+    private double cloudEvolveTiles;
+    // The wave clock rate last frame, so a storm's rate change can be folded into the clock phase.
+    private float lastWaterWaveRate = -1f;
+    // Eased share of the storm's wind 0..1. One value drives the plants' throw and period and the
+    // sea's height and pace, so the whole scene answers the same gust.
+    private float stormWind;
+    // Accumulated sway angle in radians. Accumulating the angle rather than multiplying a clock by
+    // the period keeps a period change (rain arriving) from teleporting every plant's phase.
+    private double foliageWindPhase;
+    private final RtTimeWarp timeWarp = new RtTimeWarp();
     private long waveClockNanos;
     // The traced camera's lens, which carries the focal plane from frame to frame so auto-focus racks
     // into place rather than jumping to whatever the crosshair found last frame.
@@ -1294,7 +1405,17 @@ public final class RtComposite {
                     "monolithic.rgen.spv",
                     "monolithic_lean.rgen.spv",
                     "monolithic_lean_noprobe.rgen.spv",
-                    "monolithic_lean_fast.rgen.spv"};
+                    "monolithic_lean_fast.rgen.spv",
+                    // The flat cloud layer, in the same order as the RAYGEN_*_FLAT constants.
+                    "primary_flat.rgen.spv",
+                    "indirect_flat.rgen.spv",
+                    "primary_flat_no_march.rgen.spv",
+                    "indirect_flat_no_march.rgen.spv",
+                    "monolithic_flat.rgen.spv",
+                    "primary_flat_fast.rgen.spv",
+                    "indirect_flat_fast.rgen.spv",
+                    "monolithic_flat_fast.rgen.spv",
+                    "cloud_half.rgen.spv"};
             // The RTXDI record exists only when the vendored shader library was present at build time
             // (it is NVIDIA-proprietary and not committed). Dropping it here leaves one pipeline path
             // for both builds: without the record the pass is never dispatched and its flag stays clear.
@@ -1306,7 +1427,8 @@ public final class RtComposite {
                 rtxdiSpatialRaygen = RAYGEN_RTXDI_SPATIAL;
             }
             worldPipeline = RtPipeline.create(ctx, raygenShaders,
-                    new String[]{"sky.rmiss.spv", "guide.rmiss.spv", "sky_no_cloud.rmiss.spv"},
+                    new String[]{"sky.rmiss.spv", "guide.rmiss.spv", "sky_no_cloud.rmiss.spv",
+                            "sky_flat.rmiss.spv"},
                     "closest_hit.rchit.spv", "any_hit.rahit.spv",
                     WorldPushConstantsData.BYTE_SIZE, bindlessTextureCapacity);
             // Per-frame world data lives in this BDA ring; the pipeline pushes its address and hot fields.
@@ -1468,6 +1590,7 @@ public final class RtComposite {
         bindReservoirImages();
         bindFocusDepthImages();
         bindIndirectHalfImages();
+        bindCloudHalfImage();
         // Always bound: the trace writes this slot on frames flagged for volume diagnostics, and the
         // placeholder keeps that write legal while no debug view samples the image.
         long volumeView = volumeDebugView();
@@ -1520,6 +1643,23 @@ public final class RtComposite {
             return;
         }
         worldPipeline.setIndirectHalfImages(indirectHalfImages[0].view, indirectHalfImages[1].view);
+    }
+
+    /** Bind the half-resolution cloud deck image the cloud pass writes and the sky miss reads. */
+    private void bindCloudHalfImage() {
+        if (worldPipeline == null || cloudHalfImage == null) {
+            return;
+        }
+        worldPipeline.setCloudHalfImage(cloudHalfImage.view);
+    }
+
+    /**
+     * The half-resolution deck image's size along one axis. sky.rmiss derives the same dimensions from its
+     * own dispatch size to place a pixel in the image, so the allocation, the dispatch and the shader's
+     * {@code (dims + 1) / 2} must all round identically.
+     */
+    private static int cloudHalfSize(int renderSize) {
+        return Math.max(1, (renderSize + 1) / 2);
     }
 
     /** Whether this frame's focal plane comes from metering the trace, which needs the depth image live. */
@@ -1647,6 +1787,10 @@ public final class RtComposite {
             half.destroy();
         }
         indirectHalfImages = new RtImage[0];
+        if (cloudHalfImage != null) {
+            cloudHalfImage.destroy();
+            cloudHalfImage = null;
+        }
         reservoirWrite = 0;
         if (gNormal != null) {
             gNormal.destroy();
@@ -1976,6 +2120,12 @@ public final class RtComposite {
                             "indirect half " + halfW + "x" + halfH),
                     ctx.createStorageImage(halfW, halfH, VK10.VK_FORMAT_R32_SFLOAT,
                             "indirect half depth " + halfW + "x" + halfH)};
+            // Half the render size per axis, rounded up. sky.rmiss derives the same dimensions from its own
+            // dispatch size to place this pixel in the image, so the two must round identically.
+            int cloudHalfW = cloudHalfSize(renderW);
+            int cloudHalfH = cloudHalfSize(renderH);
+            cloudHalfImage = ctx.createStorageImage(cloudHalfW, cloudHalfH,
+                    VK10.VK_FORMAT_R16G16B16A16_SFLOAT, "cloud half " + cloudHalfW + "x" + cloudHalfH);
             // Per-pixel volumetric diagnostics, same render resolution as the guides the primary pass
             // writes them from. Only the dedicated volume views read them.
             renderSizeVolumeDebug = volumeDebugWanted;
@@ -2217,31 +2367,80 @@ public final class RtComposite {
                 wtg = ((wc >> 8) & 0xFF) / 255f;
                 wtb = (wc & 0xFF) / 255f;
             }
-            // Accumulate the wave clock from a clamped per-frame step rather than reading it off the wall
-            // clock, so changing the speed control alters the rate without teleporting the phase. The step
-            // clamp keeps a stall or a pause from fast-forwarding the sea. The clock is a double that never
-            // wraps: the shader only ever sees each band's share of it reduced modulo 2*pi, so no wrap can
-            // jump the pattern.
+            // Accumulate the three animation clocks from a clamped per-frame step rather than reading
+            // them off the wall clock, so changing a speed control alters the rate without teleporting a
+            // phase. The step clamp keeps a stall or a pause from fast-forwarding a field. Each clock is a
+            // double; water never wraps, and the shader only ever sees each band's share reduced modulo
+            // 2*pi, so no wrap can jump the pattern.
             long waveClockNow = System.nanoTime();
             double waveClockStep = waveClockNanos == 0L ? 0.0
                     : Math.min(Math.max((waveClockNow - waveClockNanos) / 1.0e9, 0.0), 0.25);
             waveClockNanos = waveClockNow;
-            waterWaveClock += waveClockStep;
+            // A day-clock jump (a time command or a sleep skip) starts a short burst in which the clocks
+            // run fast and ease back. The envelope is shared; each channel applies it only while its own
+            // switch is on, so a switch changed in the settings screen takes effect on the next frame.
+            float warp = timeWarp.update(level, level == null ? 0L : level.getDefaultClockTime(),
+                    (float) waveClockStep);
+            waterWaveClock += waveClockStep
+                    * (CausticaConfig.Rt.TimeWarp.WATER.value() ? warp : 1f);
+            cloudClockSeconds += waveClockStep
+                    * (CausticaConfig.Rt.TimeWarp.CLOUDS.value() ? warp : 1f);
+            // The float clock clouds and fog animate on still has to wrap somewhere. The wrap is long
+            // enough that a session cannot reach it.
+            float cloudClock = (float) (cloudClockSeconds % CLOUD_CLOCK_WRAP);
+            // Both layers drift on the authored wind, turned by the rain's wind azimuth: one control
+            // describes the whole sky. Each layer integrates its own speed into a displacement vector,
+            // so moving a speed slider changes the rate instead of rephasing everything that already
+            // drifted, and turning the azimuth re-aims the wind from here on.
+            double cloudWindAzimuth = Math.toRadians(CausticaConfig.Rt.Sky.RAIN_STREAK_WIND_ANGLE.value());
+            Float2 cloudWind = RtCloudField.samplingWind(cloudWindAzimuth);
+            double cloudDriftStep = waveClockStep
+                    * (CausticaConfig.Rt.TimeWarp.CLOUDS.value() ? warp : 1f);
+            cloudDeckDriftX += cloudWind.x() * cloudDriftStep
+                    * CausticaConfig.Rt.Volume.CLOUD_SPEED.value();
+            cloudDeckDriftZ += cloudWind.y() * cloudDriftStep
+                    * CausticaConfig.Rt.Volume.CLOUD_SPEED.value();
+            cloudFlatDriftX += cloudWind.x() * cloudDriftStep
+                    * CausticaConfig.Rt.Volume.CLOUD_FLAT_SPEED.value();
+            cloudFlatDriftZ += cloudWind.y() * cloudDriftStep
+                    * CausticaConfig.Rt.Volume.CLOUD_FLAT_SPEED.value();
+            // The shapes' own clock, independent of how fast the field travels.
+            cloudEvolveTiles += cloudDriftStep * CausticaConfig.Rt.Volume.CLOUD_EVOLUTION.value()
+                    * CLOUD_EVOLUTION_TILES_PER_SECOND;
+            Float4 waterParams = linearAcesCgFromSrgb(wtr, wtg, wtb, cloudClock);
+            // Weather drives the volume block, the sky's own dimming and the storm wind below: the levels
+            // are read before any consumer so every reader sees one consistent snapshot.
+            float partialTick = Minecraft.getInstance().getDeltaTracker().getGameTimeDeltaPartialTick(false);
+            boolean weatherPossible = level.canHaveWeather();
+            float rainLevel = weatherPossible ? level.getRainLevel(partialTick) : 0f;
+            float thunderLevel = weatherPossible ? level.getThunderLevel(partialTick) : 0f;
+            float stormTarget = weatherPossible ? Math.clamp(rainLevel, 0f, 1f) : 0f;
+            float stormStep = 1f - (float) Math.exp(
+                    -Math.max(waveClockStep, 0.0) / STORM_WIND_FADE_SECONDS);
+            stormWind += (stormTarget - stormWind) * stormStep;
+            // Wave-shape controls, read per frame: height and wavelength scale the spectrum in the
+            // shader, clock rate scales the accumulated time above. All 1 is the authored look. A storm
+            // raises the height and lowers the clock rate, so the sea grows into a slower swell. The
+            // wavelength is deliberately left alone: every band reads it with its own wavenumber, so a
+            // change there could not be folded back into one clock without a jump; the rate can.
+            float waveHeight = Math.min(3f, CausticaConfig.Rt.Composite.WATER_WAVE_HEIGHT.value()
+                    * (1f + STORM_WAVE_HEIGHT_GAIN * stormWind));
+            float waveRate = Math.max(0f, CausticaConfig.Rt.Composite.WATER_WAVE_SPEED.value()
+                    * (1f - STORM_WAVE_SPEED_GAIN * stormWind));
+            // Rescale the accumulated clock by the rate ratio so the per-band phases stay where they
+            // were when a storm changes the rate: rate * clock is continuous, so the sea slows down
+            // in place instead of re-rolling from a new phase.
+            if (waterWaveTimeValid && lastWaterWaveRate > 1.0e-4 && waveRate > 1.0e-4) {
+                double rateScale = lastWaterWaveRate / waveRate;
+                waterWaveClock *= rateScale;
+                previousWaterWaveClock *= rateScale;
+            }
+            lastWaterWaveRate = waveRate;
             double priorWaveClock = waterWaveTimeValid ? previousWaterWaveClock : waterWaveClock;
             previousWaterWaveClock = waterWaveClock;
             waterWaveTimeValid = true;
-            // The single float clock clouds, fog and foliage animate on still has to wrap somewhere. The
-            // wrap is long enough that a session cannot reach it, and the water field no longer reads it.
-            float cloudClock = (float) (waterWaveClock % CLOUD_CLOCK_WRAP);
-            Float4 waterParams = linearAcesCgFromSrgb(wtr, wtg, wtb, cloudClock);
-            // Wave-shape controls, read per frame: height and wavelength scale the spectrum in the shader,
-            // clock rate scales the accumulated time above. All 1 is the authored look. The fourth lane is
-            // not a wave control but rides along in the same push: how much of its Fresnel reflection water
-            // keeps.
-            Float4 waterWave = new Float4(CausticaConfig.Rt.Composite.WATER_WAVE_HEIGHT.value(),
-                    CausticaConfig.Rt.Composite.WATER_WAVE_SCALE.value(),
-                    CausticaConfig.Rt.Composite.WATER_WAVE_SPEED.value(),
-                    CausticaConfig.Rt.Composite.WATER_REFLECTION.value());
+            Float4 waterWave = new Float4(waveHeight, CausticaConfig.Rt.Composite.WATER_WAVE_SCALE.value(),
+                    waveRate, CausticaConfig.Rt.Composite.WATER_REFLECTION.value());
             // Lock the wave field to the world: the shaders shade at the rebased hit position, so the
             // per-band phase, clock phase and noise-lattice shift below fold the rebase origin back in.
             RtWaterWaves.Frame waves = RtWaterWaves.frame(terrain.blockX, terrain.blockY, terrain.blockZ,
@@ -2256,10 +2455,22 @@ public final class RtComposite {
             // feeds the hit shader entity path (per-prim normal/tint) and motion vectors.
             // Plants inside the sway radius get their cutout vertices rewritten and their acceleration
             // structure rebuilt here, before the instance list is handed to the entity pass: the TLAS below
-            // copies the instances, so the new structures must be in place first. The wind rides the wave
-            // clock, whose clamped step keeps a stall from teleporting it.
-            List<RtAccel.PreparedBlas> foliageBlas = terrain.prepareFoliageSway(ctx, (float) camX, (float) camY,
-                    (float) camZ, cloudClock);
+            // copies the instances, so the new structures must be in place first. The wind has its own
+            // accumulator, whose clamped step keeps a stall from teleporting it.
+            // Plants answer the same storm with a longer, stronger swing. The phase accumulates from
+            // the instantaneous period, so the gust changes the pace without moving a single plant.
+            float swayPeriod = CausticaConfig.Rt.Foliage.SWAY_PERIOD.value()
+                    * (1f + STORM_SWAY_PERIOD_GAIN * stormWind);
+            double windStep = Math.max(waveClockStep, 0.0)
+                    * (CausticaConfig.Rt.TimeWarp.FOLIAGE.value() ? warp : 1f);
+            foliageWindPhase += windStep * (Math.PI * 2.0) / Math.max(swayPeriod, 0.1);
+            // 20*pi is the common period of the gust and the 0.7x ripple, so reducing the angle to it
+            // keeps both continuous while the float handed to the mesh stays small.
+            foliageWindPhase %= 20.0 * Math.PI;
+            List<RtAccel.PreparedBlas> foliageBlas = terrain.prepareFoliageSway(ctx, (float) camX,
+                    (float) camY, (float) camZ, foliageWindPhase,
+                    CausticaConfig.Rt.Foliage.swayThrow()
+                            * (1f + STORM_SWAY_STRENGTH_GAIN * stormWind));
             RtEntities.FrameEntities fe = RtEntities.INSTANCE.beginFrame(ctx, terrain.staticInstances(),
                     terrain.blockX, terrain.blockY, terrain.blockZ, camX, camY, camZ, frameProjection, frameViewRotation);
             frameEntities = fe;
@@ -2268,7 +2479,7 @@ public final class RtComposite {
             // not a block-atlas sprite 鈥?see ModelBakery.BREAKING_LOCATIONS/DESTROY_TYPES), so any newly
             // resolved slot rides along with the uploadPending() call right below.
             BreakEntry[] breaking = breakingEntries(terrain);
-            SkyPush sky = skyPush();
+            SkyPush sky = skyPush((float) waveClockStep);
             // Volumetric flags. Fog follows the sky LUT's own sky-light gate: its ambient term is the
             // sky dome, which has no meaning where the sky does not light the world. The volume debug
             // views ask the primary raygen to fill the volume debug image this frame.
@@ -2284,6 +2495,17 @@ public final class RtComposite {
                     .getEffectiveRenderDistance());
             float edgeFadeStart = (float) (edgeBlocks
                     * CausticaConfig.Rt.Volume.EDGE_FADE_START.value());
+            // The traced LOD field's own far fade, with a switch, an opacity and a start of its own: it
+            // touches LOD rectangles only, and never the traced world inside the render distance. Its end
+            // is dh.lod-max-distance, the cap that admits sections at all (RtDhLods applies the same dial),
+            // so 0 keeps every section DH asks for and leaves the field with no end the CPU can name: no
+            // band. The start is held at or beyond the render distance, so the two fades own disjoint
+            // ranges, and a cap inside the render distance leaves nothing beyond it to fade.
+            int lodEdgeBlocks = CausticaConfig.Rt.Dh.MAX_DISTANCE.value();
+            boolean lodFadeOn = skyLit && CausticaConfig.Rt.Dh.LOD_ENABLED.value()
+                    && CausticaConfig.Rt.Dh.LOD_FADE_ENABLED.value() && lodEdgeBlocks > edgeBlocks;
+            float lodFadeStart = (float) Math.min(lodEdgeBlocks,
+                    Math.max(edgeBlocks, CausticaConfig.Rt.Dh.LOD_FADE_START.value()));
             if (fogOn) {
                 flags |= WORLD_FLAG_FOG;
             }
@@ -2298,12 +2520,6 @@ public final class RtComposite {
             if (waterFogOn) {
                 flags |= WORLD_FLAG_WATER_FOG | WORLD_FLAG_VOLUME_SHADOW;
             }
-            // Weather drives the volume block and the sky's own dimming: the levels are pushed whether
-            // or not a feature currently consumes them, so every reader sees one consistent snapshot.
-            float partialTick = Minecraft.getInstance().getDeltaTracker().getGameTimeDeltaPartialTick(false);
-            boolean weatherPossible = level.canHaveWeather();
-            float rainLevel = weatherPossible ? level.getRainLevel(partialTick) : 0f;
-            float thunderLevel = weatherPossible ? level.getThunderLevel(partialTick) : 0f;
             Biome.Precipitation cameraPrecipitation = cameraPrecipitationType();
             boolean precipitatingAtCamera = cameraPrecipitation != Biome.Precipitation.NONE;
             boolean snowAtCamera = cameraPrecipitation == Biome.Precipitation.SNOW;
@@ -2321,20 +2537,30 @@ public final class RtComposite {
                     && CausticaConfig.Rt.Volume.FOG_RAIN.value() > 0f) {
                 flags |= WORLD_FLAG_RAIN_FOG;
             }
-            // Cloud mode: 0 off, 1 the marched cumulus deck. A dimension with no sky light has no sky
-            // for the deck to sit in, so it is forced off.
+            // Cloud mode: 0 off, 1 the marched deck, 2 the flat vanilla-style sheet. A dimension with no
+            // sky light has no sky for either layer to sit in, so the mode is forced off.
             int cloudMode = skyLit ? CausticaConfig.Rt.Volume.CLOUD_MODE.value() : 0;
-            // The deck samples two 3D noise volumes. If they could not be generated (device memory) it
-            // has nothing to march, so the sky stays clear rather than sampling an undefined descriptor.
+            // Both layers sample the shape noise volume. If it could not be generated (device memory)
+            // there is nothing to march or to threshold, so the sky stays clear rather than sampling an
+            // undefined descriptor.
             if (cloudNoise == null || cloudNoise.shape() == null || cloudNoise.detail() == null) {
                 cloudMode = CausticaConfig.Rt.Volume.CLOUD_OFF;
             }
+            boolean cloudVisible = cloudMode > CausticaConfig.Rt.Volume.CLOUD_OFF;
+            boolean flatCloud = cloudMode == CausticaConfig.Rt.Volume.CLOUD_FLAT;
             boolean cloudShadowActive = cloudMode > 0 && CausticaConfig.Rt.Volume.CLOUD_SHADOW.value();
             if (cloudMode > 0) {
                 flags |= WORLD_FLAG_CLOUD | (cloudMode << WORLD_CLOUD_MODE_SHIFT);
             }
             if (cloudShadowActive) {
                 flags |= WORLD_FLAG_CLOUD_SHADOW;
+            }
+            // Only the marched deck has a walk to move: the flat sheet is one slab crossing whatever the
+            // resolution, so a half-resolution pass would buy nothing and the flag stays clear there.
+            boolean cloudHalfRes = cloudMode == CausticaConfig.Rt.Volume.CLOUD_MARCHED
+                    && CausticaConfig.Rt.Volume.CLOUD_HALF_RES.value();
+            if (cloudHalfRes) {
+                flags |= WORLD_FLAG_CLOUD_HALF;
             }
             int debugViewValue = debugView();
             if (skyLit && debugViewValue >= DEBUG_VIEW_VOLUME_FIRST && debugViewValue <= DEBUG_VIEW_VOLUME_LAST) {
@@ -2378,6 +2604,11 @@ public final class RtComposite {
             if (rtxdiEnabled()) {
                 flags |= WORLD_FLAG_RTXDI_DI;
             }
+            // The RTXDI debug view only reads the spatial pass's own output, so it travels with the same
+            // enablement the pass itself has: without reservoirs the frame keeps its traced radiance.
+            if (debugViewValue == DEBUG_VIEW_RTXDI) {
+                flags |= WORLD_FLAG_RTXDI_DEBUG;
+            }
             // NEE-AT owns the same bounce-0 emitter term RTXDI would, so the two bits never travel together;
             // the shader additionally requires a published state address, which is why a frame whose bake
             // could not run falls back to the static distributions instead of sampling nothing.
@@ -2386,8 +2617,10 @@ public final class RtComposite {
             }
             // The volume-free raygen records are only correct while nothing that consumes those integrals
             // is on. The cloud shadow field is one of those consumers even when the visible layer is off.
+            // The edge fade is not an integral: it is a blend toward the sky that compiles into every
+            // tier, so its flag stays out of this test.
             boolean leanVolumePath = (flags & (WORLD_FLAG_FOG | WORLD_FLAG_CLOUD
-                    | WORLD_FLAG_CLOUD_SHADOW | WORLD_FLAG_EDGE_FADE | WORLD_FLAG_RAIN_FOG
+                    | WORLD_FLAG_CLOUD_SHADOW | WORLD_FLAG_RAIN_FOG
                     | WORLD_FLAG_WATER_FOG | WORLD_FLAG_VOLUME_DEBUG)) == 0;
             // Vanilla's own GameTime fraction, for the end portal's layer scroll (see the lane's comment).
             float timeOfDayFrac = (level.getGameTime() % 24000L + partialTick) / 24000.0f;
@@ -2400,6 +2633,19 @@ public final class RtComposite {
             float cloudCameraX = (float) (camX - terrain.blockX);
             float cloudCameraZ = (float) (camZ - terrain.blockZ);
             float cloudAbsoluteY = (float) camY;
+            // The rain blend itrpVolumeParams applies to the noise scale, repeated here so the pushed
+            // world anchors describe the exact lattice the shader samples this frame.
+            float cloudRain = Mth.clamp(rainLevel * CausticaConfig.Rt.Volume.CLOUD_RAIN.value(), 0f, 1f);
+            float cloudRainScale = CausticaConfig.Rt.Volume.VOL_RAIN_SCALE.value() > 0f
+                    ? CausticaConfig.Rt.Volume.VOL_RAIN_SCALE.value()
+                    : CausticaConfig.Rt.Volume.VOL_SCALE.value();
+            float cloudScale = Math.max(
+                    Mth.lerp(cloudRain, CausticaConfig.Rt.Volume.VOL_SCALE.value(), cloudRainScale), 1e-3f);
+            RtCloudField.Frame cloudField = RtCloudField.frame(terrain.blockX, terrain.blockZ,
+                    cloudDeckDriftX, cloudDeckDriftZ, cloudFlatDriftX, cloudFlatDriftZ,
+                    cloudScale, CausticaConfig.Rt.Volume.VOL_BASE_NOISE.value(),
+                    CausticaConfig.Rt.Volume.VOL_DETAIL_NOISE.value());
+            Float2 cloudLean = RtCloudField.lean(cloudWindAzimuth);
             // The enchantment overlay is not an animated texture: vanilla scrolls one fixed glint image
             // across the model with a texture matrix. The matrix's translation is that scroll, and it is
             // identical for every glint render type (the UV scale, which does differ per type, rides the
@@ -2469,6 +2715,9 @@ public final class RtComposite {
                     sky.dimensionAmbient(),
                     sky.dimensionFog(),
                     sky.look4(),
+                    sky.look5(),
+                    sky.aurora(),
+                    sky.rainbow(),
                     sky.sunUv(),
                     sky.moonUv(),
                     sky.endFlashUv(),
@@ -2523,12 +2772,20 @@ public final class RtComposite {
                     new Float4(cloudCameraX, cloudAbsoluteY, cloudCameraZ, rainLevel),
                     // x wind speed (the clock the deck's drift runs on), y rain response, z the
                     // cloud-shadow look switch (0 = shadows on, which is what the shader's own test
-                    // reads), w unused.
+                    // reads), w the step budget of the secondary rays that cross the deck.
                     new Float4(CausticaConfig.Rt.Volume.CLOUD_SPEED.value(),
                             CausticaConfig.Rt.Volume.CLOUD_RAIN.value(),
                             cloudShadowActive ? 0f : 1f,
-                            0f),
-                    // ---- The marched deck's option set.
+                            CausticaConfig.Rt.Volume.VOL_BOUNCE_STEPS.value()),
+                    // ---- Wind displacement of the two layers and the world anchors of their fields.
+                    // A rebase moves the trace's origin; the anchors are what keep the sky's pattern
+                    // where it was, and the flat grid phase is what slides its boxes with the wind.
+                    cloudField.motion(),
+                    cloudField.anchor(),
+                    cloudField.field(),
+                    cloudLean,
+                    (float) cloudEvolveTiles,
+                    // ---- The deck's option set.
                     new Float4(CausticaConfig.Rt.Volume.VOL_ALTITUDE.value(),
                             CausticaConfig.Rt.Volume.VOL_THICKNESS.value(),
                             CausticaConfig.Rt.Volume.VOL_COVERAGE.value(),
@@ -2545,6 +2802,14 @@ public final class RtComposite {
                             CausticaConfig.Rt.Volume.VOL_QUALITY.value(),
                             CausticaConfig.Rt.Volume.VOL_RAIN_DENSITY.value(),
                             CausticaConfig.Rt.Volume.VOL_RAIN_SCALE.value()),
+                    // ---- Frame-cost dials of the two volume passes (the shaders' budgets, not their
+                    // look). x the deck's march distance cap in blocks, y the empty-space step
+                    // multiplier, z the sky samples behind the uniform fog's horizon average, w the
+                    // patchy band's march steps.
+                    new Float4(CausticaConfig.Rt.Volume.VOL_MAX_MARCH.value(),
+                            CausticaConfig.Rt.Volume.VOL_EMPTY_STEP.value(),
+                            CausticaConfig.Rt.Volume.FOG_HAZE_SAMPLES.value(),
+                            CausticaConfig.Rt.Volume.FOG_LAYER_STEPS.value()),
                     // ---- Patchy fog band. x bottom abs Y, y the densest height (clamped above the
                     // bottom so an inverted pair cannot make the band's span negative), z falloff above
                     // the centre, w strength (0 = the band is off, the shader's own early-out).
@@ -2579,6 +2844,11 @@ public final class RtComposite {
                     // the render distance says.
                     new Float4(edgeFadeOn ? CausticaConfig.Rt.Volume.EDGE_FADE_OPACITY.value() : 0f,
                             edgeFadeStart, (float) edgeBlocks, 0f),
+                    // ---- The traced LOD field's far fade, the same shape with every dial of its own. Only a
+                    // PAYLOAD_LOD hit reads it, and a zero x leaves it inert: a field with no cap, or a fade
+                    // switched off, has nothing to dissolve.
+                    new Float4(lodFadeOn ? CausticaConfig.Rt.Dh.LOD_FADE_OPACITY.value() : 0f,
+                            lodFadeStart, lodEdgeBlocks, 0f),
                     // ---- Water-volume block. x the body's single-scatter fraction sigmaS/sigmaT
                     // (zero while the fog is off, which is the integrator's own early-out), y the
                     // water phase's Henyey鈥揋reenstein g, z the sky term's weight, w the surface
@@ -2719,9 +2989,10 @@ public final class RtComposite {
             RtGpuTiming.mark(cmd, "skyLut");
 
             // Compile-time path selection: an all-volume-off frame uses the lean twins; a frame with
-            // fog/shafts/edge fade but neither visible clouds nor a relevant shadow field keeps those
-            // integrals while every cloud function is stubbed; a shadow-only frame keeps the shadow
-            // field but removes the visible layer; only a visible cloud frame pays the full records.
+            // fog/shafts but neither visible clouds nor a relevant shadow field keeps those integrals
+            // while every cloud function is stubbed; a shadow-only frame keeps the shadow field but
+            // removes the visible layer; only a visible cloud frame pays the full records. The edge
+            // fade compiles into every tier, so it never pushes a frame off the lean twins.
             // While the march tier is off, each of those tiers is swapped for its no-march twin, so a
             // frame that only ever evaluates the closed form does not carry the heterogeneous fog
             // integrator's registers.
@@ -2732,6 +3003,13 @@ public final class RtComposite {
             // compiles the inert paths out.
             boolean probesOn = CausticaConfig.Rt.Lights.RADIANCE_CACHE.value();
             boolean risOn = CausticaConfig.Rt.Lights.RIS_CANDIDATES.value() > 0;
+            // The flat tier cuts more than the deck's march: the fog/water integrals and the probe
+            // grid / ReSTIR code go with it. That is only honest while every one of those features is
+            // off, which is the same test the lean tier applies to the whole frame; the edge fade is
+            // not one of them, since its blend compiles into this tier too.
+            boolean flatFast = flatCloud && !probesOn && !risOn
+                    && (flags & (WORLD_FLAG_FOG | WORLD_FLAG_RAIN_FOG
+                            | WORLD_FLAG_WATER_FOG | WORLD_FLAG_VOLUME_DEBUG)) == 0;
             if (leanVolumePath) {
                 if (!probesOn && !risOn) {
                     primaryRaygen = RAYGEN_PRIMARY_LEAN_FAST;
@@ -2744,19 +3022,53 @@ public final class RtComposite {
                     indirectRaygen = RAYGEN_INDIRECT_LEAN;
                 }
             } else if (!fogOn) {
-                if (!cloudShadowActive) {
-                    primaryRaygen = RAYGEN_PRIMARY_NO_CLOUD_NO_MARCH;
-                    indirectRaygen = RAYGEN_INDIRECT_NO_CLOUD_NO_MARCH;
-                } else {
+                // The visible layer is a sky-miss record, not a raygen integral, so it survives the
+                // no-march swap: a frame that still shows clouds needs a record whose miss draws them.
+                if (flatFast) {
+                    primaryRaygen = RAYGEN_PRIMARY_FLAT_FAST;
+                    indirectRaygen = RAYGEN_INDIRECT_FLAT_FAST;
+                } else if (flatCloud) {
+                    primaryRaygen = RAYGEN_PRIMARY_FLAT_NO_MARCH;
+                    indirectRaygen = RAYGEN_INDIRECT_FLAT_NO_MARCH;
+                } else if (cloudVisible) {
                     primaryRaygen = RAYGEN_PRIMARY_NO_MARCH;
                     indirectRaygen = RAYGEN_INDIRECT_NO_MARCH;
+                } else if (cloudShadowActive) {
+                    primaryRaygen = RAYGEN_PRIMARY_SHADOW_ONLY_NO_MARCH;
+                    indirectRaygen = RAYGEN_INDIRECT_SHADOW_ONLY_NO_MARCH;
+                } else {
+                    primaryRaygen = RAYGEN_PRIMARY_NO_CLOUD_NO_MARCH;
+                    indirectRaygen = RAYGEN_INDIRECT_NO_CLOUD_NO_MARCH;
                 }
-            } else if (!cloudShadowActive) {
-                primaryRaygen = RAYGEN_PRIMARY_NO_CLOUD;
-                indirectRaygen = RAYGEN_INDIRECT_NO_CLOUD;
-            } else {
+            } else if (flatCloud) {
+                // The flat layer has its own records: the deck's march is not compiled into them, so
+                // this mode never carries its registers even though the sky pass still runs.
+                primaryRaygen = RAYGEN_PRIMARY_FLAT;
+                indirectRaygen = RAYGEN_INDIRECT_FLAT;
+            } else if (cloudVisible) {
+                // Visible clouds select the record whose miss draws the layer, shadow field or not:
+                // "shadow only" and "no cloud" both compile the visible layer out of their miss.
                 primaryRaygen = RAYGEN_PRIMARY;
                 indirectRaygen = RAYGEN_INDIRECT;
+            } else if (cloudShadowActive) {
+                primaryRaygen = RAYGEN_PRIMARY_SHADOW_ONLY;
+                indirectRaygen = RAYGEN_INDIRECT_SHADOW_ONLY;
+            } else {
+                primaryRaygen = RAYGEN_PRIMARY_NO_CLOUD;
+                indirectRaygen = RAYGEN_INDIRECT_NO_CLOUD;
+            }
+
+            // Which layer the frame draws is decided above by the mode flag, and which record draws it
+            // by this pair of indices; neither is visible in the picture, so the pairing is logged once
+            // per change (the RAYGEN_* constants name the records).
+            if (cloudMode != loggedCloudMode || primaryRaygen != loggedPrimaryRaygen) {
+                CausticaMod.LOGGER.info("RT cloud layer: {} (mode {}), pass-A record {}{}",
+                        cloudMode == CausticaConfig.Rt.Volume.CLOUD_FLAT ? "vanilla boxes"
+                                : cloudMode == CausticaConfig.Rt.Volume.CLOUD_MARCHED
+                                        ? "volumetric deck" : "off",
+                        cloudMode, primaryRaygen, flatFast ? " (flat fast tier)" : "");
+                loggedCloudMode = cloudMode;
+                loggedPrimaryRaygen = primaryRaygen;
             }
 
             // The fused raygen owns both dispatches' outputs, so it is dispatched instead of them, never
@@ -2772,7 +3084,8 @@ public final class RtComposite {
                     // for the NEE-AT bake to run: the distributions would describe the frame before.
                     && !neeAtDirect(lightAliasesPresent)) {
                 if (!leanVolumePath) {
-                    fusedRaygen = RAYGEN_MONOLITHIC;
+                    fusedRaygen = flatFast ? RAYGEN_MONOLITHIC_FLAT_FAST
+                            : flatCloud ? RAYGEN_MONOLITHIC_FLAT : RAYGEN_MONOLITHIC;
                 } else if (!probesOn && !risOn) {
                     fusedRaygen = RAYGEN_MONOLITHIC_LEAN_FAST;
                 } else if (!probesOn) {
@@ -2780,6 +3093,16 @@ public final class RtComposite {
                 } else {
                     fusedRaygen = RAYGEN_MONOLITHIC_LEAN;
                 }
+            }
+            // The half-resolution deck has to be finished before either dispatch reaches a camera miss: the
+            // two-pass order reads it in pass B, and the fused record reads it in the one dispatch that
+            // covers both. Pass A never reads it — a guide-only trace skips the layer entirely.
+            if (cloudHalfRes) {
+                try (RtDebugLabels.Scope ignored = RtDebugLabels.scope(ctx, cmd, "world cloud half trace")) {
+                    active.trace(cmd, cloudHalfSize(renderW), cloudHalfSize(renderH), pushConstants,
+                            RAYGEN_CLOUD_HALF);
+                }
+                VulkanCommandEncoder.memoryBarrier(cmd, stack);
             }
             if (fusedRaygen >= 0) {
                 // One dispatch writes both image sets, so the clears must land ahead of it rather than
@@ -3049,6 +3372,43 @@ public final class RtComposite {
             }
             RtGpuTiming.mark(cmd, "lens");
 
+            // Rain on the camera. The lens wets at the weather's own rate and dries in three
+            // seconds once the rain has left it -- including wherever rain streaks are not drawn at
+            // all, so stepping under a roof or through a portal still lets the drops run dry.
+            boolean dropletsOn = CausticaConfig.Rt.Sky.SCREEN_DROPLETS.value();
+            if (!dropletsOn) {
+                // The switch is the player asking for a dry lens, not for a slow dry-out.
+                lensWetness = 0f;
+                lensDensity = 0f;
+            }
+            boolean rainingOnLens = dropletsOn && weatherPossible && liquidRainAtCamera
+                    && rainLevel > RAIN_MIN_LEVEL && skyLit && skyAccess > 0.2f
+                    && cameraExposedToSky();
+            float lensTarget = rainingOnLens ? Math.min(1f, rainLevel * 4f) : 0f;
+            float lensStep = (float) Math.max(waveClockStep, 0.0);
+            if (lensTarget >= lensWetness) {
+                lensWetness = Math.min(lensTarget, lensWetness + lensStep / LENS_WETTING_SECONDS);
+            } else {
+                lensWetness = Math.max(lensTarget, lensWetness - lensStep / LENS_DRYING_SECONDS);
+            }
+            if (lensWetness <= 0f) {
+                lensWetness = 0f;
+                lensDensity = 0f;
+            }
+            if (rainingOnLens) {
+                // While it rains, the field follows the weather and keeps falling. Drying freezes
+                // both the density and the clock, so no drop is born during the fade: the leftovers
+                // only slide on, slowed, until they leave the glass.
+                lensDensity = lensTarget;
+                lensClockSeconds += Math.max(waveClockStep, 0.0);
+                lensDrySeconds = 0.0;
+            } else if (lensWetness > 0f) {
+                lensDrySeconds += Math.max(waveClockStep, 0.0);
+            } else {
+                lensDrySeconds = 0.0;
+            }
+            float dropletStrength = lensDensity;
+            float dropletFade = lensWetness;
             try (RtDebugLabels.Scope ignored = RtDebugLabels.scope(ctx, cmd, "map RT to display");
                  RtFrameStats.Scope ignoredStats = RtFrameStats.FRAME.stage("frame.displayMap")) {
                 displayPipeline.dispatch(cmd, displayW, displayH, CausticaConfig.Rt.Hdr.enabled(),
@@ -3067,7 +3427,9 @@ public final class RtComposite {
                         // Needs the meter, not just the setting: in manual exposure mode evScene is
                         // never refreshed, so there is no absolute luminance to adapt to.
                         CausticaConfig.Rt.Tonemap.PURKINJE.value() && exposure.isAuto(),
-                        CausticaConfig.Rt.Tonemap.PURKINJE_STRENGTH.value());
+                        CausticaConfig.Rt.Tonemap.PURKINJE_STRENGTH.value(),
+                        dropletStrength, (float) (lensClockSeconds % CLOUD_CLOCK_WRAP),
+                        dropletFade, (float) lensDrySeconds);
             }
             VulkanCommandEncoder.memoryBarrier(cmd, stack); // compose images visible to the sharpen pass
 
@@ -3129,11 +3491,13 @@ public final class RtComposite {
             RtGpuTiming.mark(cmd, "display");
             VulkanCommandEncoder.memoryBarrier(cmd, stack); // display output visible to debug composite
 
-            if (debugView != 0) {
+            if (debugView != 0 && debugView != DEBUG_VIEW_RTXDI) {
                 // Debug content is composited only after the real scene has completed trace, RR/fallback,
                 // exposure, and display mapping. It therefore observes the renderer without perturbing
                 // exposure history or feeding literal diagnostic colors through ACES. Debug presentation
                 // remains SDR for now; a PQ swapchain uses the existing SDR->PQ conversion path.
+                // View 14 is not composited here: the RTXDI spatial pass already replaced the scene, and
+                // the normal display chain above is what has to present it.
                 try (RtDebugLabels.Scope ignored = RtDebugLabels.scope(ctx, cmd, "debug present");
                      RtFrameStats.Scope ignoredStats = RtFrameStats.FRAME.stage("frame.debugPresent")) {
                     debugPresentPipeline.dispatch(cmd, displayW, displayH, debugView,
@@ -3212,8 +3576,9 @@ public final class RtComposite {
 
     private record SkyPush(Float4 celestial, Float4 look0, Float4 look1, Float4 look2, Float4 look3,
                            Float4 skyEnvironment, Float4 skyboxState, Float4 dimensionLight,
-                           Float4 dimensionAmbient, Float4 dimensionFog, Float4 look4,
-                           Float4 sunUv, Float4 moonUv, Float4 endFlashUv) {}
+                           Float4 dimensionAmbient, Float4 dimensionFog, Float4 look4, Float4 look5,
+                           Float4 aurora, Float4 rainbow, Float4 sunUv, Float4 moonUv,
+                           Float4 endFlashUv) {}
 
     private record CelestialUv(Float4 sun, Float4 moon) {}
 
@@ -3349,7 +3714,7 @@ public final class RtComposite {
                 mc.level.getThunderLevel(partialTick));
     }
 
-    private SkyPush skyPush() {
+    private SkyPush skyPush(float dtSeconds) {
         Minecraft mc = Minecraft.getInstance();
         float partial = mc.getDeltaTracker().getGameTimeDeltaPartialTick(false);
         var probe = mc.gameRenderer.mainCamera().attributeProbe();
@@ -3427,6 +3792,43 @@ public final class RtComposite {
         RtLookPackage.Sky sky = LOOK.sky();
         RtLookPackage.Lighting lighting = LOOK.lighting();
         RtLookPackage.End end = LOOK.end();
+        // The aurora is the biome's, not the storm's: cameraPrecipitationType() reports SNOW from the
+        // biome's temperature whether or not anything is falling, so a clear snowy night shows the
+        // curtains and the storm itself only dims what is drawn (through the sky's weather factor).
+        float auroraTarget = CausticaConfig.Rt.Sky.AURORA.value()
+                && cameraPrecipitationType() == Biome.Precipitation.SNOW ? 1f : 0f;
+        float auroraRate = 1f - (float) Math.exp(-Math.max(dtSeconds, 0f) / AURORA_FADE_SECONDS);
+        auroraGain += (auroraTarget - auroraGain) * auroraRate;
+        if (Math.abs(auroraTarget - auroraGain) < 1.0e-4f) {
+            auroraGain = auroraTarget;
+        }
+        // The bow is the shower's memory: the ground's soak keeps it up after the rain level has
+        // fallen back, the rain that is still falling has to have cleared first (the sun has to reach
+        // the drops in front of the viewer), and only a liquid-rain biome can make one. The shader
+        // applies the sun's own elevation gate on top of this.
+        float rainbow = 0f;
+        if (CausticaConfig.Rt.Sky.RAINBOW.value() && mc.level.canHaveWeather() && skyLightFactor > 0f
+                && cameraPrecipitationType() == Biome.Precipitation.RAIN) {
+            float rainNow = mc.level.getRainLevel(partial);
+            float cleared = 1f - smoothStep((rainNow - 0.2f) / 0.5f);
+            rainbow = Math.min(1f, Math.clamp(rainSoak, 0f, 1f) * 1.5f) * cleared;
+        }
+        // The sun's own elevation is what decides whether a bow can exist at all: at sin > 0.67
+        // (42 degrees) the whole circle sits below the horizon. Logging the transition with both
+        // numbers makes "I cannot see it" answerable from the log.
+        float sunElevationSin = (float) (Math.cos(sky.sunNoonSouthTiltDegrees() * toRadians)
+                * Math.cos(sunAngle));
+        if (rainbow > 0.05f && loggedRainbow <= 0.05f) {
+            CausticaMod.LOGGER.info("Rainbow active: strength {}, sun elevation sin {}{}",
+                    String.format(java.util.Locale.ROOT, "%.2f", rainbow),
+                    String.format(java.util.Locale.ROOT, "%.2f", sunElevationSin),
+                    sunElevationSin > 0.67f
+                            ? " (above 42 degrees: the bow circle is entirely below the horizon)"
+                            : "");
+        } else if (rainbow <= 0.05f && loggedRainbow > 0.05f) {
+            CausticaMod.LOGGER.info("Rainbow ended");
+        }
+        loggedRainbow = rainbow;
         CelestialUv uv = celestialUv(moonPhase);
         return new SkyPush(
                 new Float4(sunAngle, moonAngle, starAngle, starBrightness),
@@ -3448,9 +3850,18 @@ public final class RtComposite {
                 dimensionFog,
                 new Float4(end.flashIlluminanceLux(), end.flashQuadLuminanceCdM2(),
                         end.ambientIlluminanceLux(), end.skyBoxGain()),
+                new Float4(lighting.moonDiscLuminanceCdM2(), lighting.auroraLuminanceCdM2(), 0f, 0f),
+                new Float4(auroraGain, 0f, 0f, 0f),
+                new Float4(rainbow, 0f, 0f, 0f),
                 uv.sun(),
                 uv.moon(),
                 new Float4(endFlashU0, endFlashV0, endFlashU1, endFlashV1));
+    }
+
+    /** The shader's smoothstep for an unclamped argument, used where a host-side curve mirrors one. */
+    private static float smoothStep(float t) {
+        t = Math.clamp(t, 0.0f, 1.0f);
+        return t * t * (3f - 2f * t);
     }
 
     /**

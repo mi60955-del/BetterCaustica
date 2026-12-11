@@ -93,6 +93,12 @@ import world_common;
 [[vk::binding(23, 0)]][format("rgba16f")] public RWTexture2D<float4> indirectHalf;
 [[vk::binding(24, 0)]][format("r32f")] public RWTexture2D<float> indirectHalfDepth;
 
+// The marched cloud deck at half resolution: rgb is the deck's own radiance in absolute scene units and
+// alpha its transmittance, written by cloud_half.rgen and read back by the sky miss on the camera
+// segment. Allocated and bound on every frame like the pair above, so the descriptor layout does not
+// change with the setting.
+[[vk::binding(30, 0)]][format("rgba16f")] public RWTexture2D<float4> cloudHalf;
+
 // Indirect-trace counters, in the order RtTraceStats reads them. All are summed over the pixels this
 // dispatch actually traced, so the host derives the layer failure/rescue rates and the mean shadow rays
 // per traced pixel from them. The pixel count is accumulated here rather than computed on the host: the

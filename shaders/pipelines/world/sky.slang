@@ -517,9 +517,13 @@ public struct SkyState {
     public float  moonAngularRadius;
     public float  sunDiscHalfAngle;    // drawn size, decoupled from the NEE radius (vanilla quads are huge)
     public float  moonDiscHalfAngle;
+    public float  moonDiscLuminance;   // cd/m², the drawn full moon's sunlit highlands (see discRadiance)
     public float  starAngle;
     public float  starLuminance;       // cd/m², MC's star brightness times the look package's anchor
     public float  airglowLuminance;    // cd/m², the real moonless-night floor (airglow + unresolved stars)
+    public float  auroraLuminance;     // cd/m² scale of the green edge; zero unless a snowy night with the switch on
+    public float  auroraTime;          // s, monotonic drift clock for the curtain pattern
+    public float  rainbowStrength;     // 0..1, the host's after-rain gate; zero the rest of the time
     public float  noonTilt;
     public float  groundAlbedo;
     public float  horizonSoften;       // radians below the horizon over which the ground fades in
@@ -570,9 +574,16 @@ public SkyState skyState(WorldPush push) {
     s.moonAngularRadius = push.skyLook1.z;
     s.sunDiscHalfAngle = push.skyLook2.x;
     s.moonDiscHalfAngle = push.skyLook2.y;
+    s.moonDiscLuminance = push.skyLook5.x;
     s.starAngle = push.celestial.z;
     s.starLuminance = push.celestial.w * push.skyLook0.w;
     s.airglowLuminance = push.skyLook0.z;
+    // The snow factor rides the push (the host resolves the biome and the switch); weather dimming is
+    // folded in below with every other radiometric input, so a storm darkens the curtains by the same
+    // factor it darkens the stars and the atmosphere.
+    s.auroraLuminance = max(push.skyLook5.y, 0.0) * max(push.aurora.x, 0.0);
+    s.auroraTime = max(push.waterParams.w, 0.0);
+    s.rainbowStrength = saturate(push.rainbow.x);
     s.groundAlbedo = push.skyLook3.x;
     s.horizonSoften = push.skyLook3.y;
     s.moonPhaseIndex = push.skyLook2.w;
@@ -608,8 +619,10 @@ public SkyState skyState(WorldPush push) {
     s.sunIlluminance *= s.weatherDim;
     s.moonIlluminance *= s.weatherDim;
     s.moonFullIlluminance *= s.weatherDim;
+    s.moonDiscLuminance *= s.weatherDim;
     s.starLuminance *= s.weatherDim;
     s.airglowLuminance *= s.weatherDim;
+    s.auroraLuminance *= s.weatherDim;
     return s;
 }
 
@@ -652,6 +665,219 @@ public float3 dimensionSkyRadiance(SkyState s, float3 dir) {
     return sky * (s.airglowLuminance / luma) + ambient;
 }
 
+// ---- Aurora -------------------------------------------------------------------------------------
+//
+// Emission from the thermosphere over a snowy night: oxygen's 557.7 nm green at the bottom of each
+// curtain, nitrogen's violet fringes above. It is an emissive layer rather than a scattering one, so it
+// is evaluated where stars are — the miss shader, plus the SH irradiance bake that turns it into the
+// light a snowfield receives — and never enters the sky-view LUT.
+//
+// The curtain geometry is a cylinder around the viewer. `u` is arc length along the horizon and `h` is
+// the height at which a ray crosses a shell AURORA_SHELL radii out, so a curtain is a band of constant
+// azimuth whose rays stay vertical all the way up instead of converging like a painted plane. The shell
+// sits far beyond the loaded world, so the layer is direction-only and has no parallax.
+//
+// The whole function is gated by auroraLuminance, which the host zeroes outside a snowy biome and with
+// the Sky page's switch off, so every other night pays one comparison.
+public static const float AURORA_SHELL = 3.0;
+// Vertical pull toward the horizon: `h` and the far ring's shifted copy are scaled by this, so the
+// curtains hang lower (roughly half their former elevation) and compress vertically while the
+// azimuthal sheet spacing (`u`) stays put.
+public static const float AURORA_HEIGHT_SCALE = 2.0;
+// Pattern drift, in shell units per second. Slow enough that the curtains breathe instead of scrolling.
+public static const float AURORA_DRIFT = 0.012;
+// Chromaticity weights for the green oxygen line, the teal transition and the violet nitrogen fringe.
+// auroraLuminanceCdM2 scales all three; the curtain mask decides how much of that scale a pixel sees.
+public static const float3 AURORA_GREEN  = float3(0.00, 0.82, 0.16);
+public static const float3 AURORA_TEAL   = float3(0.00, 0.55, 0.38);
+public static const float3 AURORA_VIOLET = float3(0.32, 0.02, 0.55);
+// The sun's elevation through which the curtains fade: they need a dark sky, so they are gone by the
+// time the sun is a degree above the horizon and fully present once civil twilight ends.
+public static const float AURORA_NIGHT_LOW  = -0.10;
+public static const float AURORA_NIGHT_HIGH =  0.02;
+
+// Hoskins-style hash: no integer state, stable under the fp32 the GPU and the preview both use.
+public float auroraHash(float2 p) {
+    float3 p3 = frac(float3(p.x, p.y, p.x) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return frac((p3.x + p3.y) * p3.z);
+}
+
+public float auroraNoise(float2 p) {
+    float2 i = floor(p);
+    float2 f = frac(p);
+    float2 w = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    float a = auroraHash(i);
+    float b = auroraHash(i + float2(1.0, 0.0));
+    float c = auroraHash(i + float2(0.0, 1.0));
+    float d = auroraHash(i + float2(1.0, 1.0));
+    return lerp(lerp(a, b, w.x), lerp(c, d, w.x), w.y);
+}
+
+public float auroraFbm(float2 p) {
+    float total = 0.0;
+    float amp = 0.5;
+    for (int i = 0; i < 4; i++) {
+        total += amp * auroraNoise(p);
+        p = p * 2.03 + float2(19.7, -7.3);
+        amp *= 0.5;
+    }
+    return total * (1.0 / 0.9375);
+}
+
+/**
+ * The curtains as seen along {@code dir}. World north is -Z, so the oval is centred on the azimuth the
+ * celestial pole stands over — the direction a Minecraft winter night already points at.
+ */
+public float3 auroraRadiance(float3 dir, SkyState state) {
+    if (state.auroraLuminance <= 0.0 || dir.y <= 0.0) {
+        return float3(0.0);
+    }
+    float night = 1.0 - smoothstep(AURORA_NIGHT_LOW, AURORA_NIGHT_HIGH, state.sunDir.y);
+    if (night <= 0.0) {
+        return float3(0.0);
+    }
+
+    float azimuth = atan2(dir.x, -dir.z);
+    // Floor the horizontal share at roughly a degree of elevation: the shell height diverges at the
+    // horizon, and letting `h` run to six digits there only burns the noise lattice's fp32 precision.
+    float horizontal = max(sqrt(dir.x * dir.x + dir.z * dir.z), 0.02);
+    float u = azimuth * AURORA_SHELL;
+    float h = AURORA_SHELL * AURORA_HEIGHT_SCALE * dir.y / horizontal;
+    float drift = state.auroraTime * AURORA_DRIFT;
+    // The oval is centred toward the pole and gone by the far side: a hard zero at due south also
+    // hides the atan2 seam, where the curtain coordinate wraps from +pi to -pi.
+    float north = smoothstep(-0.85, 0.95, cos(azimuth));
+
+    // Near curtains. `coord` folds the azimuth into repeated sheets; the warp along h leans them, and
+    // the wavy `bottom`/`height` pair gives each sheet its own hanging edge and vertical extent.
+    float un = u * 0.9;
+    float warp = auroraFbm(float2(un * 0.42 + drift * 0.5, h * 0.16 + 2.3));
+    float warp2 = auroraFbm(float2(un * 0.13 + 17.0 - drift * 0.2, h * 0.08 + 5.5));
+    float coord = un + warp * 2.4 + warp2 * 3.6 + 0.55 * sin(h * 0.35 + drift * 0.7);
+    float f = coord - floor(coord);
+    float sheet = smoothstep(0.02, 0.16, f) * (1.0 - smoothstep(0.45, 0.98, f));
+    float patch = smoothstep(0.36, 0.58, auroraFbm(float2(un * 0.26 + 5.1 + drift * 0.15, 1.7)))
+            * (0.55 + 0.45 * smoothstep(0.32, 0.58,
+                    auroraFbm(float2(un * 0.11 - 7.3, h * 0.05 + 2.2))));
+    float bottom = 0.02 + 0.75 * auroraFbm(float2(un * 1.35 + 9.2 + drift * 0.3, 3.7))
+            + 0.25 * sin(un * 0.9 + 1.3);
+    float height = 0.8 + 3.4 * auroraFbm(float2(un * 0.62 + 13.0, 7.3));
+    float vertical = smoothstep(bottom, bottom + 0.06, h)
+            * (1.0 - smoothstep(bottom + height * 0.55, bottom + height, h));
+    float rays = auroraFbm(float2(un * 5.2 + drift * 0.8, h * 0.13 + 4.0));
+    rays = 0.30 + 0.70 * smoothstep(0.22, 0.78, rays);
+    float fine = auroraFbm(float2(un * 24.0 + drift * 2.0, h * 0.55 + 8.0));
+    rays *= 0.65 + 0.35 * smoothstep(0.25, 0.75, fine);
+    float main = sheet * patch * vertical * rays * north;
+
+    // Far ring: a second, taller sheet seen above and through the first, dimmer and violet.
+    float u2 = u * 0.62 + 11.0;
+    float h2 = h * 1.15 + 0.4 * AURORA_HEIGHT_SCALE;
+    float coord2 = u2 * 0.85
+            + auroraFbm(float2(u2 * 0.35 - drift * 0.3, h2 * 0.14 + 6.2)) * 2.2
+            + 0.4 * sin(h2 * 0.3);
+    float f2 = coord2 - floor(coord2);
+    float sheet2 = smoothstep(0.04, 0.20, f2) * (1.0 - smoothstep(0.50, 1.0, f2));
+    float patch2 = smoothstep(0.40, 0.62, auroraFbm(float2(u2 * 0.22 - 3.3, 2.6 + drift * 0.1)));
+    float bottom2 = 0.25 + 0.70 * auroraFbm(float2(u2 * 1.1 + 2.9, 8.1));
+    float height2 = 0.8 + 2.4 * auroraFbm(float2(u2 * 0.55 + 6.4, 1.2));
+    float vertical2 = smoothstep(bottom2, bottom2 + 0.08, h2)
+            * (1.0 - smoothstep(bottom2 + height2 * 0.5, bottom2 + height2, h2));
+    float main2 = sheet2 * patch2 * vertical2 * rays * north;
+
+    float rel = saturate((h - bottom) / max(height, 0.3));
+    float rel2 = saturate((h2 - bottom2) / max(height2, 0.3));
+    float3 color = AURORA_GREEN * (1.0 - smoothstep(0.0, 0.35, rel))
+            + AURORA_TEAL * smoothstep(0.0, 0.35, rel) * (1.0 - smoothstep(0.35, 0.8, rel))
+            + AURORA_VIOLET * smoothstep(0.35, 0.85, rel) * 0.85;
+    float3 violet = AURORA_VIOLET * (0.35 + 0.65 * smoothstep(0.1, 0.8, rel2));
+    // A soft horizon gate: below the line there is ground and no curtain, and a hard cut would draw
+    // the shell's base as a wire.
+    float horizonFade = smoothstep(-0.005, 0.03, dir.y);
+    return (color * main * (1.0 - 0.55 * rel)
+            + violet * main2 * (1.0 - 0.5 * rel2) * 0.30)
+            * (state.auroraLuminance * night * horizonFade);
+}
+
+// ---- Rainbow ------------------------------------------------------------------------------------
+//
+// Sunlight that enters a falling drop, reflects once off its far wall and leaves refracted comes back
+// around the anti-solar point: the primary bow, a spectrum from violet on the inside to red on the
+// outside of a circle about 42 degrees across. Two internal reflections make the fainter secondary
+// about 9 degrees further out, with its colours reversed. Both are drawn as emission over the dome,
+// like the aurora: a bow is light the atmosphere has already redirected, not a light source that a
+// surface could sample, so it never enters the SH irradiance bake. The host raises the strength once
+// a shower has stopped (see WorldPush.rainbow), and the geometry itself needs the sun above the
+// horizon, which is why a bow cannot exist at night.
+//
+// The bow's absolute level is a fraction of the direct sun the drops receive rather than an authored
+// cd/m² constant: the rainbow is concentrated sunlight, so its brightness tracks the look package's
+// sun illuminance (and its weather dimming) the same way every other sunlit value does.
+
+public static const float RAINBOW_GAIN = 0.030;
+// Angular radii of the two bows, measured from the anti-solar point.
+public static const float RAINBOW_PRIMARY_IN = 0.695;    // 39.8 degrees, violet
+public static const float RAINBOW_PRIMARY_OUT = 0.744;   // 42.6 degrees, red
+public static const float RAINBOW_SECONDARY_IN = 0.873;  // 50.0 degrees, red
+public static const float RAINBOW_SECONDARY_OUT = 0.936; // 53.6 degrees, violet
+// The secondary carries two internal reflections instead of one, so it is a small share of the primary.
+public static const float RAINBOW_SECONDARY_GAIN = 0.22;
+
+// Linear BT.709. The bands are not normalised to equal luminance: the eye reads the red edge as the
+// brightest part of a bow, and a per-channel tone curve keeps the saturated bands saturated.
+public static const float3 RAINBOW_VIOLET = float3(0.30, 0.02, 0.62);
+public static const float3 RAINBOW_BLUE   = float3(0.02, 0.16, 0.85);
+public static const float3 RAINBOW_GREEN  = float3(0.02, 0.75, 0.12);
+public static const float3 RAINBOW_YELLOW = float3(0.95, 0.75, 0.02);
+public static const float3 RAINBOW_RED    = float3(1.00, 0.06, 0.01);
+
+/** The visible spectrum across a bow band: 0 is the violet edge, 1 the red edge. */
+public float3 rainbowSpectrum(float t) {
+    t = saturate(t);
+    float3 color = RAINBOW_VIOLET;
+    color = lerp(color, RAINBOW_BLUE, smoothstep(0.00, 0.28, t));
+    color = lerp(color, RAINBOW_GREEN, smoothstep(0.25, 0.52, t));
+    color = lerp(color, RAINBOW_YELLOW, smoothstep(0.50, 0.74, t));
+    color = lerp(color, RAINBOW_RED, smoothstep(0.72, 0.95, t));
+    return color;
+}
+
+/**
+ * A band's radial window: the outer edge is the sharp one (the red side of the primary is where a
+ * bow stops), the inner edge spreads out the way the violet side does. {@code t} runs 0 at the inner
+ * radius to 1 at the outer one.
+ */
+public float rainbowBand(float t) {
+    return smoothstep(0.0, 0.18, t) * (1.0 - smoothstep(0.90, 1.0, t));
+}
+
+/**
+ * Both bows as seen along {@code dir}. {@code strength} is the host's after-rain gate; the sun's
+ * elevation gates and scales the bow here, so a setting over a clear dry day draws nothing.
+ */
+public float3 rainbowRadiance(float3 dir, SkyState state) {
+    if (state.rainbowStrength <= 0.0 || state.sunDir.y <= 0.0 || dir.y <= 0.0) {
+        return float3(0.0);
+    }
+    float3 antiSun = -state.sunDir;
+    float angle = acos(clamp(dot(dir, antiSun), -1.0, 1.0));
+    float3 bands = float3(0.0);
+
+    float primary = (angle - RAINBOW_PRIMARY_IN) / (RAINBOW_PRIMARY_OUT - RAINBOW_PRIMARY_IN);
+    bands += rainbowSpectrum(primary) * rainbowBand(primary);
+
+    float secondary = (angle - RAINBOW_SECONDARY_IN)
+            / (RAINBOW_SECONDARY_OUT - RAINBOW_SECONDARY_IN);
+    bands += rainbowSpectrum(1.0 - secondary) * rainbowBand(secondary) * RAINBOW_SECONDARY_GAIN;
+
+    // A low sun reddens and dims through the air mass the drops see, and the bow's own foot fades at
+    // the horizon so the arc never ends on a cut line.
+    float sunFade = smoothstep(0.0, 0.10, state.sunDir.y);
+    float horizonFade = smoothstep(0.0, 0.015, dir.y);
+    return bands * (state.sunIlluminance * RAINBOW_GAIN * state.rainbowStrength * sunFade * horizonFade);
+}
+
 public struct CelestialLight {
     public float3 dir;
     public float3 illuminance;  // linear BT.709, lux at the viewer
@@ -668,10 +894,15 @@ public float3 skyDome(Sampler2D viewLut, float3 dir, SkyState state) {
 }
 
 /**
- * The radiance the diffuse sky basis integrates: the dome plus the isotropic airglow floor, blended toward
- * the dimension's own flat sky colour by the same factor world.rmiss uses. Resolved stars are deliberately
- * absent — their integral over the sphere is negligible next to either term, and a point-like source is
- * exactly what a one-sample estimator turns into a firefly.
+ * The radiance the diffuse sky basis integrates: the dome plus the isotropic airglow floor, blended
+ * toward the dimension's own flat sky colour by the same factor world.rmiss uses. Resolved stars are
+ * deliberately absent — their integral over the sphere is negligible next to either term, and a
+ * point-like source is exactly what a one-sample estimator turns into a firefly.
+ *
+ * <p>The aurora is added by the SH irradiance bake only, not here: this function is also the fog's and
+ * the render edge's sky reference, which is inlined into the raygen, and the curtain field must not
+ * spend the raygen's registers. The bake is where an extended emitter belongs anyway — it is the one
+ * consumer that turns a dome into irradiance.
  */
 public float3 skyDiffuseRadiance(Sampler2D viewLut, float3 dir, SkyState state) {
     float3 sky = skyDome(viewLut, dir, state) + state.airglowLuminance;

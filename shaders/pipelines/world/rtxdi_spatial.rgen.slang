@@ -5,6 +5,11 @@
 // The shaded estimate is added to the indirect output at full strength — no 1/spp factor. A reservoir
 // is not a path sample: its history length plays the role the sample count plays for the path tracer,
 // and dividing by spp as well would darken it by spp.
+//
+// Under WORLD_FLAG_RTXDI_DEBUG (composite.debug-view 14) every pixel is instead REPLACED by the RTXDI
+// estimate: zero where the guides describe no surface or the reservoir shades to nothing, the shaded
+// radiance everywhere else. The view answers exactly where RTXDI contributes direct light, so a frame
+// whose refractions are lit only in part of the image can be read directly instead of A/B'd.
 import rtxdi_bridge;
 import bindings;
 import world_common;
@@ -26,6 +31,7 @@ void main()
         return;
     }
     int2 pix = int2(dispatchIndex);
+    bool debugView = (worldPush.flags & WORLD_FLAG_RTXDI_DEBUG) != 0u;
 
     float3 hitPos;
     float3 n;
@@ -36,9 +42,21 @@ void main()
     float rough;
     if (!rtxdiPrimarySurface(pix, hitPos, n, v, rd, diffAlb, F0, rough))
     {
+        if (debugView)
+        {
+            outImage[pix] = float4(0.0, 0.0, 0.0, 1.0);
+        }
         return;
     }
 
     float3 radiance = rtxdiSpatialShade(pix, hitPos, n, v, rd, diffAlb, F0, rough);
-    outImage[pix] += float4(radiance * worldPush.preExposure, 0.0);
+    if (debugView)
+    {
+        outImage[pix] = float4(clamp(radiance * worldPush.preExposure,
+                float3(0.0, 0.0, 0.0), float3(HALF_MAX, HALF_MAX, HALF_MAX)), 1.0);
+    }
+    else
+    {
+        outImage[pix] += float4(radiance * worldPush.preExposure, 0.0);
+    }
 }

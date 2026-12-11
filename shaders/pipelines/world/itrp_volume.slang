@@ -1,10 +1,20 @@
-// Clouds and air fog, ported from Caustica-Horizon's ITRP-style volume stack.
+// Clouds and air fog.
 //
 // Two pieces, each replacing the path tracer's previous procedural cloud/fog integrators:
-//   * a marched cumulus deck (itrpVolumeClouds) lit in ITRP's reference units,
+//   * a marched cumulus deck (itrpVolumeClouds) in the Nubis style — a Perlin-Worley shape volume
+//     eroded by Worley detail, a low-frequency coverage map, a height profile, Beer transmittance
+//     toward the sun and multiple scattering by phase-lobe octaves — following Caustica-Horizon's
+//     volumetric deck, re-expressed on this renderer's two procedural 3D noise volumes and lit in
+//     ITRP's reference units,
 //   * the air itself: an analytic ground shadow from that deck (itrpCloudShadow) read by every NEE
 //     site, a uniform height fog with one stochastic scatter point per segment (itrpTransportMedium)
-//     and a patchy band of drifting wisps (itrpFogLayer).
+//     and a patchy band of drifting wisps (itrpFogLayer), both ported from Caustica-Horizon's
+//     ITRP-style volume stack.
+//
+// The deck has a cheaper second face, itrpFlatClouds: vanilla's cloud layer, traced as the boxes it
+// is drawn from — 12-block cells, 4 blocks tall, shaded per face. It shares the deck's noise, weather
+// and ground shadow, and one ray meets its cell after one or two tests instead of a march, which is
+// what makes the mode the single biggest lever on what clouds add to a frame.
 //
 // Units. The cloud model was written in ITRP's arbitrary reference scale, where the sky and the
 // clouds share one number line. This renderer works in absolute photometric radiance (cd/m²) and
@@ -23,13 +33,24 @@ import bindings;
 // Cloud shadow is a look switch: 0 = the deck shadows the sun, 1 = it does not.
 bool itrpCloudShadowOff(WorldPush w) { return w.cloudParams.z > 0.5; }
 
+// Which layer this frame draws, out of the frame flags. Every reader asks the same way, so the sky
+// miss, the shadow field and the volume debug image cannot disagree about the mode.
+public uint itrpCloudMode(WorldPush w) {
+    return (w.flags >> WORLD_CLOUD_MODE_SHIFT) & WORLD_CLOUD_MODE_MASK;
+}
+
 // The trace runs in rebased coordinates; the cloud and fog fields are pinned to ABSOLUTE height
-// (their altitude is a world height, not a camera offset), while their XZ noise stays in the
-// rebased frame so a far-from-origin camera does not lose precision in the lattice.
+// (their altitude is a world height, not a camera offset), while their XZ lattices are re-anchored to
+// the world every frame by the fractional offsets in cloudAnchor / cloudField. Those offsets are what
+// keep a rebase (the terrain origin jumping when the player walks far enough) from dragging the whole
+// sky pattern sideways with it.
 public float3 itrpAirSpace(WorldPush w, float3 p) {
     return float3(p.x, p.y + (w.cloudWorld.y - w.camOffset.y), p.z);
 }
 
+// The deck's lighting model is reference-unit maths; the flat layer never enters it, and its
+// closed-form atmosphere is what the flat module leaves out.
+#ifndef CAUSTICA_FLAT_CLOUD_PATH
 // ---- ITRP reference atmosphere ---------------------------------------------------------------
 //
 // Closed-form exponential-atmosphere transfer used only to light the cloud deck: the deck's ambient
@@ -110,18 +131,24 @@ public float3 itrpCloudBeam(float3 activeLight, float altitude, float nightAmpli
     return exp(-(float3(0.17, 0.40, 0.99) + 0.05) * column - horizonTail)
             * saturate(activeLight.y * 40.0) * nightAmplitude;
 }
-// ---- Cloud deck --------------------------------------------------------------------------------
+#endif // CAUSTICA_FLAT_CLOUD_PATH
+// ---- Cloud deck ----------------------------------------------------------------------------------
 //
-// A cumulus deck marched in Nubis style: Perlin-Worley shape eroded by Worley detail, a
-// low-frequency coverage map, a height profile, Beer transmittance toward the sun and a
-// multiple-scattering approximation by phase-lobe octaves. The two 3D noise textures are
-// generated procedurally at load time (ItrpVolumeNoise). Rendered in ITRP's reference units and
-// mapped to scene radiance per frame by itrpCloudUnitScale.
+// A cumulus deck in the Nubis style: a Perlin-Worley shape volume eroded by a Worley detail volume,
+// thresholded by a low-frequency coverage map, shaped by a height profile that peaks low in the deck
+// and tapers to its top, marched at a fixed step count, and lit by a Beer transmittance toward the
+// sun whose octaves stand in for multiple scattering. The two 3D noise volumes are generated
+// procedurally at load time (ItrpVolumeNoise). Rendered in ITRP's reference units and mapped to
+// scene radiance per frame by itrpCloudUnitScale.
 
 static const float VOLUME_PLANET_RADIUS = 6360000.0;
-static const float VOLUME_MAX_MARCH = 60000.0;
+// Extinction per block at density 1, and the fraction of it the light march applies: the sun leg is
+// deliberately far thinner than the view leg, so the inside of a thick puff stays lit instead of
+// going black.
 static const float VOLUME_VIEW_EXTINCTION = 0.416;
 static const float VOLUME_LIGHT_EXTINCTION = 0.08;
+// How fast the far field melts into the sky behind it, per block of mean scattering distance.
+static const float VOLUME_DECK_AERIAL_FADE = 8.0e-5;
 
 public struct VolumeParams {
     public float bottom;
@@ -137,7 +164,27 @@ public struct VolumeParams {
     public float coverageOffset;
     public float quality;
     public float rain;
+    // Shared cloud/fog clock, read only by the per-ray march jitter; the drift lanes below carry the
+    // advection, which the host integrates so a speed change cannot rephase it.
     public float time;
+    // Frame-cost budgets (WorldPush.volumeCost / cloudParams.w), floored on the CPU: a march distance,
+    // an empty-space step multiplier and the secondary rays' step count.
+    public float maxMarch;
+    public float emptyStep;
+    public int bounceSteps;
+    // Wind displacement of the two layers (blocks, see WorldPush.cloudMotion), the tower lean rotated
+    // to that wind, and the fractional world anchors of the three procedural fields plus the flat
+    // layer's grid phase. See WorldPush.cloudAnchor / cloudField.
+    public float2 deckDrift;
+    public float2 flatDrift;
+    public float2 lean;
+    public float2 anchorShape;
+    public float2 anchorDetail;
+    public float2 anchorMap;
+    public float2 flatFrac;
+    // Shape evolution: tiles of the shape/detail volumes' height axis scrolled so far (see
+    // WorldPush.cloudEvolve). Zero leaves the noise field frozen and only its drift moves.
+    public float evolve;
 };
 
 public VolumeParams itrpVolumeParams(WorldPush w) {
@@ -157,6 +204,20 @@ public VolumeParams itrpVolumeParams(WorldPush w) {
     p.quality = max(w.cloudVolume3.y, 0.25);
     p.rain = rain;
     p.time = w.waterParams.w * w.cloudParams.x;
+    // Each of these ends a loop or a walk, so a zero would collapse the deck rather than cheapen it; the
+    // floors are the same ones the config's own ranges carry, restated here so a frame that never went
+    // through the settings screen cannot produce them either.
+    p.maxMarch = max(w.volumeCost.x, 100.0);
+    p.emptyStep = max(w.volumeCost.y, 1.0);
+    p.bounceSteps = clamp(int(w.cloudParams.w), 4, 48);
+    p.deckDrift = w.cloudMotion.xy;
+    p.flatDrift = w.cloudMotion.zw;
+    p.lean = w.cloudLean;
+    p.anchorShape = w.cloudAnchor.xy;
+    p.anchorDetail = w.cloudAnchor.zw;
+    p.anchorMap = w.cloudField.xy;
+    p.flatFrac = w.cloudField.zw;
+    p.evolve = w.cloudEvolve;
     return p;
 }
 
@@ -164,27 +225,40 @@ float volumeRemap01(float v, float lo, float hi) {
     return saturate((v - lo) / max(hi - lo, 1e-5));
 }
 
-// Height of a camera-relative-curved point above the deck base, in [0,1] across the deck.
+#ifndef CAUSTICA_FLAT_CLOUD_PATH
+// Height of a point above the deck base, as a fraction of the deck's thickness. The deck is a
+// spherical shell, so a point far downrange sits lower than its own y: the drop is the sagitta of the
+// arc between it and the camera, which is what curves the deck down toward the horizon. Unclamped;
+// the density treats anything outside [0,1] as clear air.
 float volumeHeight(float3 worldPos, float3 camera, VolumeParams p) {
     float2 dxz = worldPos.xz - camera.xz;
     float drop = dot(dxz, dxz) / (2.0 * VOLUME_PLANET_RADIUS);
     return (worldPos.y + drop - p.bottom) / p.thickness;
 }
 
-// x = shape density (no erosion), y = eroded density. h is the height fraction in the deck.
+// x = shape density (no erosion), y = eroded density. h is the height fraction in the deck. `detail`
+// adds the Worley erosion (camera rays only); the shape field alone is what the ground shadow and the
+// light march read.
 float2 volumeDensity(float3 worldPos, float h, bool detail, VolumeParams p) {
     if (h <= 0.0 || h >= 1.0) return float2(0.0, 0.0);
-    float3 wind = float3(9.0, 0.0, 3.5) * p.time;
-    // Tops drift slightly ahead of bases, leaning the towers downwind. This offset must NOT grow
-    // with thickness, or tall decks shear into long diagonal streaks.
-    float3 q = (worldPos + wind) * p.scale + float3(30.0, 0.0, -12.0) * h;
 
-    float4 n = itrpVolumeShapeNoise.SampleLevel(q * p.baseScale, 0.0);
-    // Nubis density model: Perlin-Worley eroded by a .4/.4/.2 Worley fBm.
+    // The host's accumulated wind displacement and the tower lean rotated to the same wind. The
+    // displacement is integrated on the CPU, so changing the speed slider moves no cloud: it only
+    // changes how fast the field keeps travelling.
+    float3 wind = float3(p.deckDrift, 0.0);
+    float3 q = (worldPos + wind) * p.scale + float3(p.lean.x, 0.0, p.lean.y) * h;
+
+    // The evolution scroll rides the volumes' height axis: a translating field never changes shape,
+    // but cutting the same horizontal slice from a different height does. Shape and detail share the
+    // scroll in tile units, so their features morph on the same timescale.
+    float4 n = itrpVolumeShapeNoise.SampleLevel(
+            q * p.baseScale + float3(p.anchorShape.x, p.evolve, p.anchorShape.y), 0.0);
+    // Perlin-Worley: the billowy Perlin carved by a .4/.4/.2 Worley fBm.
     float cells = dot(n.gba, float3(0.4, 0.4, 0.2));
     float shape = volumeRemap01(n.r, cells - 1.0, 1.0);
 
-    // Vertical shape: a hump that peaks low in the deck and a long taper to the top; rain squares the base.
+    // Vertical shape: a hump that peaks low in the deck, a long taper to the top, and a base squared
+    // by rain.
     float top1 = 1.0 - h; top1 = 1.0 - (top1 - 1.0) * (top1 - 1.0);
     float lower = saturate(1.15 - h * 1.43); lower = lower * lower * (3.0 - 2.0 * lower);
     shape *= top1 * 0.5 + lower * 0.5;
@@ -192,8 +266,11 @@ float2 volumeDensity(float3 worldPos, float h, bool detail, VolumeParams p) {
     float rb = saturate(h * 3.0); rb = 1.0 - (rb - 1.0) * (rb - 1.0);
     shape *= lerp(1.0, rb, p.rain);
 
-    // Low-frequency coverage map: where it is high, the threshold drops and more of the shape survives.
-    float map = itrpVolumeShapeNoise.SampleLevel(q * float3(8.5e-5, 1e-5, 8.5e-5) + p.coverageOffset, 0.0).r;
+    // Low-frequency coverage map: where it is high, the threshold drops and more of the shape
+    // survives. The map is the same volume read at a very coarse scale, so the deck needs no weather
+    // asset of its own.
+    float map = itrpVolumeShapeNoise.SampleLevel(q * float3(8.5e-5, 1e-5, 8.5e-5) + p.coverageOffset
+            + float3(p.anchorMap, 0.0), 0.0).r;
     float threshold = volumeRemap01(1.0 - map, p.coverage * 0.2, max(p.coverage, 1e-3));
     float d = volumeRemap01(shape, threshold, 1.0);
     // Denser tops, soft bottoms.
@@ -202,9 +279,14 @@ float2 volumeDensity(float3 worldPos, float h, bool detail, VolumeParams p) {
     d *= (upper * 2.0 + 1.0) * base;
     d = saturate(d);
 
+    // Detail erosion: the inverted Worley fBm is the threshold the shape must clear, so it eats into
+    // cloud edges and leaves the cores. The dial scales that threshold, so zero leaves the shape
+    // untouched and higher settings carve toward a dissolved deck. Its own anchor keeps the erosion
+    // pattern world-anchored across a rebase.
     float eroded = d;
     if (detail && d > 1e-4) {
-        float3 dq = q * p.detailScale + wind * p.scale * p.detailScale * 6.0;
+        float3 dq = q * p.detailScale + wind * p.scale * p.detailScale * 6.0
+                + float3(p.anchorDetail.x, p.evolve, p.anchorDetail.y);
         float3 dn = itrpVolumeDetailNoise.SampleLevel(dq, 0.0).rgb;
         float wisps = 1.0 - dot(dn, float3(0.625, 0.25, 0.125));
         float erosion = wisps * (0.21 - 0.11 * p.rain) * p.detailStrength;
@@ -212,6 +294,7 @@ float2 volumeDensity(float3 worldPos, float h, bool detail, VolumeParams p) {
     }
     return float2(d, eroded);
 }
+#endif // CAUSTICA_FLAT_CLOUD_PATH
 
 float volumeHash(float3 p) {
     float3 p3 = frac(p * 0.1031);
@@ -219,6 +302,7 @@ float volumeHash(float3 p) {
     return frac((p3.x + p3.y) * p3.z);
 }
 
+#ifndef CAUSTICA_FLAT_CLOUD_PATH
 // Ray against the deck shell: returns [t0, t1] (t1 < t0 = miss), camera at absolute height camY.
 float2 volumeSpan(float camY, float3 dir, VolumeParams p) {
     float r0 = VOLUME_PLANET_RADIUS + camY;
@@ -241,10 +325,12 @@ float2 volumeSpan(float camY, float3 dir, VolumeParams p) {
         return float2(tTopNear, tEnd);
     }
     float tEnd = (discB >= 0.0 && dir.y < 0.0) ? -b - sqrt(discB) : tTopFar;
-    return float2(0.0, min(tEnd, 6000.0));
+    return float2(0.0, min(tEnd, p.maxMarch));
 }
 
-// Sun visibility through the deck from a point inside it, plus multiple-scattering octaves.
+// Sun visibility through the deck from a point inside it, plus the multiple-scattering octaves. A
+// handful of taps along the light, each step 1.6x the last, accumulating the density the light has to
+// cross; the first two taps take the eroded field, the rest the shape alone.
 float volumeSunScatter(float3 pos, float3 camera, float3 light, float cosTheta, float d, float h,
                        VolumeParams p, bool detail) {
     float optical = 0.0;
@@ -258,9 +344,10 @@ float volumeSunScatter(float3 pos, float3 camera, float3 light, float cosTheta, 
         stepLen *= 1.6;
     }
     float tau = optical * VOLUME_LIGHT_EXTINCTION;
-    // Deep in-cloud light: light that has scattered many times decays far slower than single scatter,
-    // which keeps thick cumulus and overcast bases grey-white instead of black.
+    // Deep in-cloud light: sunlight that has scattered many times decays far slower than single
+    // scatter, which keeps thick cumulus and overcast bases grey-white instead of black.
     float deep = 0.35 / (1.0 + 0.03 * tau * 10.0);
+    // Multiple scattering: each octave sees less extinction and a broader phase lobe (Wrenninge-style).
     float scatter = 0.0, a = 1.0, b = 1.0, c = 1.0;
     for (int o = 0; o < 3; o++) {
         float phase = lerp(itrpPhase(-0.25 * c, cosTheta), itrpPhase(0.75 * c, cosTheta), 0.65);
@@ -271,78 +358,264 @@ float volumeSunScatter(float3 pos, float3 camera, float3 light, float cosTheta, 
     // Powder: the sunlit rims of thick puffs read darker than their cores, like real cumulus edges.
     float powder = 1.0 - exp(-d * 12.0);
     scatter *= lerp(1.0, powder * 1.6, 0.5);
+    // Bases sit in their own shadow; tops catch more light.
     return scatter * lerp(0.35, 1.0, smoothstep(0.0, 0.7, h)) * (1.0 - 0.6 * p.rain);
 }
 
-// Composites the volumetric deck over `background`. Camera rays march with detail and a full light
-// march; secondary rays take a cheap low-step estimate.
-public float3 itrpVolumeClouds(float3 background, float3 dir, float3 light, float3 sun, float3 sunBeam,
-                               float3 skyUp, float3 camera, bool cameraRay, VolumeParams p, float scale,
+// Composites the deck over `background`. Camera rays march with detail erosion and a full light
+// march; secondary rays take the cheap height estimate and no light march, since the reconstruction
+// averages them. `scale` is the reference-unit bridge (itrpCloudUnitScale).
+//
+// `skyLow` / `skyHigh` are the two halves of this frame's own sky — irradiance on a downward- and an
+// upward-facing surface, divided by pi so they are mean radiances, and divided by `scale` so they come
+// out in the reference units the rest of this function works in. They are what lights the deck: a
+// sample low in it sees the hemisphere below and a sample at the top sees the one above, so at dusk the
+// bases take the warm horizon glow while the tops keep the cold zenith. A single zenith sample cannot
+// express that split, and the reference atmosphere it used to come from dies below the horizon.
+public float3 itrpVolumeClouds(float3 background, float3 dir, float3 light, float3 sunBeam,
+                               float3 skyLow, float3 skyHigh,
+                               float3 camera, bool cameraRay, VolumeParams p, float scale,
                                out float3 radiance, out float transmittance, out float rawTransmittance) {
     radiance = float3(0.0, 0.0, 0.0);
     transmittance = 1.0;
     rawTransmittance = 1.0;
     float2 span = volumeSpan(camera.y, dir, p);
     if (span.y <= span.x) return background;
-    span.y = min(span.y, span.x + VOLUME_MAX_MARCH);
+    // The march distance is a frame-cost dial: a ray that would cross more deck than this stops there
+    // and takes the aerial fade at its own end instead of paying the rest of the traversal.
+    span.y = min(span.y, span.x + p.maxMarch);
 
+    // Step budget: the deck is sampled this many times across the span, fewer near the zenith where a
+    // steep ray already resolves the deck's height finely. Bounce rays are averaged by the
+    // reconstruction, so they take their own budget.
     float vertical = sqrt(abs(dir.y));
     int steps = cameraRay
             ? clamp(int(floor(lerp(20.0, 12.0, saturate(vertical * 1.4 - 0.4)) * p.quality)), 8, 64)
-            : 4; // bounce rays: indirect sky light only, averaged by the denoiser
-    float dt = (span.y - span.x) / float(steps);
+            : p.bounceSteps;
+    float rayLength = span.y - span.x;
+    float dt = rayLength / float(steps);
     float jitter = volumeHash(dir * 4099.0 + p.time * 13.7);
     float cosTheta = dot(dir, light);
-    // Optical depth per step scales with the deck THICKNESS, not the distance the ray travels in it:
-    // a near-horizontal ray crosses tens of thousands of blocks of deck, and per-block extinction
-    // stacked that into a solid wall near the horizon. Clouds read the same at any angle.
+    // Optical depth per step scales with the deck THICKNESS, not with the distance the ray travels in
+    // it: a near-horizontal ray crosses tens of thousands of blocks of deck, and per-block extinction
+    // stacked that into a solid wall that hid the whole sky at the horizon. Clouds then read the same
+    // at any angle, and the step count only decides how finely the field is resolved.
     float extinction = VOLUME_VIEW_EXTINCTION * p.density * p.thickness / float(steps);
     float sunGain = 1.2 * p.sunlight;
     float skyGain = 0.9 * p.skylight;
-    // Light reaching a cloud's shaded side is mostly light already scattered by the cloud plus the
-    // whole sky dome, so it is much less blue than the zenith colour.
-    float skyLum = dot(skyUp, float3(0.2126, 0.7152, 0.0722));
-    float3 ambientColor = lerp(skyUp, float3(skyLum, skyLum, skyLum), 0.55);
 
     float3 accum = float3(0.0);
     float T = 1.0;
-    float weightedT = 0.0, weightSum = 0.0;
-    for (int i = 0; i < steps; i++) {
-        float t = span.x + (float(i) + jitter) * dt;
-        float3 pos = camera + dir * t;
+    float weightedT = 0.0;
+    float weightSum = 0.0;
+    // Clear air is crossed in emptyStep-long strides and a sample inside the deck costs a full dt; the
+    // iteration cap leaves room for a ray that alternates between the two.
+    float travelled = jitter * dt;
+    for (int i = 0; i < steps + 32; i++) {
+        if (travelled >= rayLength) break;
+        float3 pos = camera + dir * (span.x + travelled);
         float h = volumeHeight(pos, camera, p);
         float2 d = volumeDensity(pos, h, cameraRay, p);
-        if (d.y <= 1e-4) continue;
+        if (d.y <= 1e-4) {
+            travelled += dt * p.emptyStep;
+            continue;
+        }
         float sigma = d.y * extinction;
         float stepT = exp(-sigma);
-        // The light march only runs where this step visibly contributes: under 0.1% of the pixel, or
-        // behind 95% opacity (all later steps together add under 5%), takes the cheap estimate.
-        float sunTerm = cameraRay && T > 0.05 && T * (1.0 - stepT) > 0.001
+        // The light march only runs where this step visibly contributes: a step adding under 0.1% of
+        // the pixel, or one behind 95% opacity (all later steps together add under 5%), takes the
+        // cheap estimate.
+        float sun = cameraRay && T > 0.05 && T * (1.0 - stepT) > 0.001
                 ? volumeSunScatter(pos, camera, light, cosTheta, d.y, h, p, true)
                 : lerp(0.35, 1.0, h) * 0.6 * (1.0 - 0.6 * p.rain);
-        float ambient = lerp(0.3, 1.0, sqrt(saturate(h))) * (1.0 - 0.5 * d.x);
-        float3 lit = sunBeam * (sunTerm * sunGain) + ambientColor * (ambient * skyGain);
+        // A sample low in the deck is lit by the sky below it and one at the top by the sky above, so
+        // the deck reads warm at its base and cold at its crown whenever those two differ — which is
+        // exactly what a sunset does, and what no single zenith sample could show. The colour is
+        // pulled a little toward its own luma because a body's shaded side is lit as much by light the
+        // cloud already scattered as by the sky, and an ambient that keeps the dome's full chroma
+        // turns an overcast deck sky-blue.
+        float3 ambientColor = lerp(skyLow, skyHigh, saturate(h));
+        ambientColor = ambientColor * 0.45 + luminance(ambientColor) * 0.55;
+        float ambient = 1.0 - 0.5 * d.x;
+        float3 lit = sunBeam * (sun * sunGain) + ambientColor * (ambient * skyGain);
         accum += T * (1.0 - stepT) * lit;
-        weightedT += t * T * (1.0 - stepT);
+        weightedT += (span.x + travelled) * T * (1.0 - stepT);
         weightSum += T * (1.0 - stepT);
         T *= stepT;
         if (T < 0.003) break;
+        travelled += dt;
     }
     if (weightSum <= 0.0) return background;
-    // Aerial fade: far clouds melt into the sky behind them instead of ending in a hard wall.
+    // Aerial fade: far clouds melt into the sky behind them instead of ending in a hard wall at the
+    // march's own cutoff.
     float hitDistance = weightedT / weightSum;
-    float fade = exp2(-hitDistance * 8e-5);
+    float fade = exp2(-hitDistance * VOLUME_DECK_AERIAL_FADE);
     transmittance = lerp(1.0, T, fade);
     rawTransmittance = T;
     radiance = accum * fade * scale;
     return background * transmittance + radiance;
 }
+#endif // CAUSTICA_FLAT_CLOUD_PATH
 
-// ---- Ground shadow from the deck -------------------------------------------------------------
+// ---- Vanilla cloud layer -------------------------------------------------------------------------
 //
-// Two shape samples along the light through the SAME deck the visible clouds march, so a lit floor
-// and the clouds above it agree without a screen-space pass or an extra geometry ray. No erosion
+// Vanilla's clouds are boxes: a 12-block cell is either empty or a 4-block-high cuboid, shaded per
+// face like a block, with hard edges. This section traces exactly that. The ray crosses the layer's
+// 4-block slab, then walks the cell grid until it meets a full cell; the face that was crossed picks
+// the shade. There is no medium, no step budget and no light march: a typical ray tests one or two
+// cells, and a ray that meets nothing leaves the slab and is sky.
+//
+// The field is the same Perlin-Worley volume the deck is cut from, and the same coarse weather slice
+// picks its gaps, so the two modes never disagree about the day's weather. What changes is only how
+// the field is read: one sample per cell, thresholded, instead of a march through its column.
+
+// Vanilla's cell is 12 blocks square and 4 blocks tall, and the layer stands at vanilla's own height:
+// the flat mode is that layer, so it does not follow the deck's altitude dial.
+static const float FLAT_CELL = 12.0;
+static const float FLAT_BOX = 4.0;
+static const float FLAT_BASE = 192.0;
+// Vanilla's block-face shading, the same ordering a cube gets, held close to one: vanilla draws its
+// clouds unlit, so a face only has to be darker enough to read the box, not dark enough to shade it.
+static const float FLAT_SHADE_UP = 1.0;
+static const float FLAT_SHADE_NS = 0.94;
+static const float FLAT_SHADE_EW = 0.88;
+static const float FLAT_SHADE_DOWN = 0.86;
+// Cells one ray may walk. A ray's path inside the 4-block slab is only 4/|dir.y| blocks long, so this
+// binds only within a degree of the horizon, where the fade has already taken the layer into the sky.
+static const int FLAT_MAX_CELLS = 48;
+// How far the layer is drawn before it melts into the sky, in blocks. The deck's reach is a frame-cost
+// dial because every step of it is paid; crossing one slab costs nothing, so this stays fixed.
+static const float FLAT_REACH = 12000.0;
+// How fast the layer melts into the sky behind it, per block of path length.
+static const float FLAT_AERIAL_FADE = 2.2e-4;
+
+// Coverage of one cell, 0..1. The ramp is narrow: a cell is either there or not, unless its shape
+// lands on the threshold, which is what gives the hard cell edges vanilla draws.
+//
+// `centre` is the cell's REBASED-world XZ centre. The flat layer's accumulated wind displacement is
+// folded into the sample here rather than into the cell position: the grid slides with the wind (see
+// itrpFlatClouds), so a box keeps its identity while it travels. Its slice through the shape volume
+// is scrolled by the evolution clock, which is what turns the travel into a change of shape rather
+// than a rigid move.
+float flatCellDensity(float2 centre, VolumeParams p) {
+    float2 drift = (centre + p.flatDrift) * p.scale;
+    float4 shapeNoise = itrpVolumeShapeNoise.SampleLevel(
+            float3(drift * p.baseScale + p.anchorShape, 0.37 + p.evolve), 0.0);
+    float worleyFbm = dot(shapeNoise.gba, float3(0.625, 0.25, 0.125));
+    float shape = volumeRemap01(shapeNoise.r, worleyFbm - 1.0, 1.0);
+
+    // The regional slice that carries the deck's weather: one field decides where both layers have
+    // gaps, so a weather system cannot be a tower in one mode and a hole in the other.
+    float3 weather = itrpVolumeShapeNoise.SampleLevel(
+            float3(drift * 8.5e-5 + p.coverageOffset + p.anchorMap, 0.5), 0.0).rgb;
+    float regional = saturate(0.5 + (weather.r - 0.69) * 2.6);
+    // The field's values sit around 0.77 with a spread near 0.09, so it is stretched to a rank-like
+    // 0..1 first. Coverage then reads as the fraction of cells that clear it — what the dial says —
+    // instead of as an offset into a field that never fills its range.
+    float rank = saturate((shape - 0.55) * 2.4);
+    float threshold = 1.0 - saturate(p.coverage * lerp(0.85, 1.10, regional));
+    return smoothstep(threshold - 0.02, threshold + 0.02, rank);
+}
+
+// The layer's ground shadow: the cell the sun leg crosses, read from the same field the visible layer
+// draws. A box blocks its own column outright, so the shadow is that cell's coverage and nothing else.
+public float itrpFlatShadow(float3 worldPos, float3 light, VolumeParams p) {
+    if (light.y <= 0.001) return 1.0;
+    float t = (FLAT_BASE - worldPos.y) / light.y;
+    if (t <= 0.0) return 1.0;
+    float3 q = worldPos + light * t;
+    float2 centre = (floor((q.xz + p.flatFrac) / FLAT_CELL) + 0.5) * FLAT_CELL - p.flatFrac;
+    return lerp(1.0, 0.12, flatCellDensity(centre, p));
+}
+
+// Composites the layer over `background`. `camera` is in air space (its Y is absolute, see
+// itrpAirSpace), and its light is the dome's average, which the fog section below owns.
+public float3 itrpFlatClouds(float3 background, float3 dir, SkyState state, CelestialLight light,
+                             float3 camera, VolumeParams p) {
+    // The slab the boxes stand in, in absolute height.
+    float baseY = FLAT_BASE;
+    float topY = baseY + FLAT_BOX;
+    if (abs(dir.y) < 1.0e-4) return background;
+    bool fromBelow = dir.y > 0.0;
+    // A ray looking up meets the slab's underside, one looking down its top; both cross it between the
+    // same two heights. An eye already inside the slab starts at its own position instead of a face.
+    float tStart = ((fromBelow ? baseY : topY) - camera.y) / dir.y;
+    if (tStart <= 0.0) tStart = 0.0;
+    float tExit = ((fromBelow ? topY : baseY) - camera.y) / dir.y;
+    if (tExit <= tStart) return background;
+
+    // Cell walk in XZ: the slab is infinite, so only the horizontal grid needs stepping. `cross` is the
+    // ray parameter at which the walk leaves the current cell along each axis, `stride` the constant
+    // between two crossings of the same axis. Both are absolute t, like `tStart` and `tExit`, so the
+    // slab's far face ends the walk. An axis the ray does not move along never advances.
+    //
+    // The grid is the world grid slid by the layer's accumulated wind displacement: flatFrac is that
+    // offset's phase within one cell, so a boundary sits at `k * FLAT_CELL - flatFrac` in world XZ. The
+    // walk runs in the phase-shifted frame where those boundaries are plain multiples of the cell.
+    float3 entry = camera + dir * tStart;
+    float2 entryShifted = entry.xz + p.flatFrac;
+    int2 cell = int2(floor(entryShifted / FLAT_CELL));
+    int2 stepAxis = int2(sign(dir.xz));
+    int2 nextCell = cell + int2(stepAxis.x > 0 ? 1 : 0, stepAxis.y > 0 ? 1 : 0);
+    float2 cross = float2(
+            dir.x == 0.0 ? 1.0e30 : tStart + (float(nextCell.x) * FLAT_CELL - entryShifted.x) / dir.x,
+            dir.z == 0.0 ? 1.0e30 : tStart + (float(nextCell.y) * FLAT_CELL - entryShifted.y) / dir.z);
+    float2 stride = float2(
+            dir.x == 0.0 ? 1.0e30 : FLAT_CELL / abs(dir.x),
+            dir.z == 0.0 ? 1.0e30 : FLAT_CELL / abs(dir.z));
+
+    bool hit = false;
+    bool crossedX = false;
+    float tCell = tStart;
+    float hitT = tStart;
+    float coverage = 0.0;
+    float shade = FLAT_SHADE_UP;
+    for (int i = 0; i < FLAT_MAX_CELLS; i++) {
+        float2 centre = (float2(cell) + 0.5) * FLAT_CELL - p.flatFrac;
+        coverage = flatCellDensity(centre, p);
+        if (coverage > 0.05) {
+            hit = true;
+            hitT = tCell;
+            // The first cell is met through the slab's own face; every later one through a side, and
+            // which side is the axis whose boundary the ray just crossed.
+            shade = i == 0 ? (fromBelow ? FLAT_SHADE_DOWN : FLAT_SHADE_UP)
+                    : (crossedX ? FLAT_SHADE_EW : FLAT_SHADE_NS);
+            break;
+        }
+        bool alongX = cross.x < cross.y;
+        crossedX = alongX;
+        if (alongX) {
+            tCell = cross.x;
+            cell.x += stepAxis.x;
+            cross.x += stride.x;
+        } else {
+            tCell = cross.y;
+            cell.y += stepAxis.y;
+            cross.y += stride.y;
+        }
+        if (tCell >= tExit) break;
+    }
+    if (!hit) return background;
+
+    // Lit as a matte body under this sky: the dome's average is the light, the sun adds a flat lift,
+    // and vanilla's own face multipliers do the rest. The dome gain sits above one because a white
+    // body under a blue dome is brighter than the dome, and painting it at the dome's own level is
+    // what makes a traced cloud read as grey fog instead.
+    float3 sky = itrpFlatAmbient(state) * 1.9;
+    float3 sun = light.illuminance * (INV_PI * saturate(light.dir.y) * 0.30);
+    float3 colour = (sky + sun) * (shade * float3(1.0, 1.0, 1.01));
+    // Melt into the sky at the reach instead of ending on a straight edge.
+    float fade = exp2(-hitT * FLAT_AERIAL_FADE)
+            * (1.0 - smoothstep(0.75 * FLAT_REACH, FLAT_REACH, hitT));
+    return lerp(background, colour, coverage * fade);
+}
+
+// ---- Ground shadow from the cloud ---- ---------------------------------------------------------
+//
+// The deck reads two shape samples along the light through the SAME field its march walks, so a lit
+// floor and the clouds above it agree without a screen-space pass or an extra geometry ray. No erosion
 // (soft penumbrae), and every NEE site reads it, the fog band's and the air's sun legs included.
+#ifndef CAUSTICA_FLAT_CLOUD_PATH
 public float itrpVolumeShadow(WorldPush w, float3 worldPos, float3 camera, float3 light) {
     VolumeParams p = itrpVolumeParams(w);
     if (light.y <= 0.001) return 1.0;
@@ -356,22 +629,44 @@ public float itrpVolumeShadow(WorldPush w, float3 worldPos, float3 camera, float
     }
     return lerp(0.06, 1.0, exp2(-d * 20.0 * max(p.density, 0.05)));
 }
+#endif // CAUSTICA_FLAT_CLOUD_PATH
 
-// Density at the midpoint of the ray's slab crossing, for the volume debug view.
+// Density at the midpoint of the ray's slab crossing, for the volume debug view. The flat layer has
+// no slab to walk, so it reports the coverage of the cell the ray crosses instead: the same lane,
+// read from the layer the frame actually draws.
 public float itrpVolumeDensityAt(WorldPush w, float3 rayOrigin, float3 dir) {
     VolumeParams p = itrpVolumeParams(w);
     float3 air = itrpAirSpace(w, rayOrigin);
-    float2 span = volumeSpan(air.y, dir, p);
-    if (span.y <= span.x) return 0.0;
-    float3 q = air + dir * (0.5 * (span.x + span.y));
-    return volumeDensity(q, volumeHeight(q, air, p), true, p).y;
+#ifndef CAUSTICA_FLAT_CLOUD_PATH
+    if (itrpCloudMode(w) != WORLD_CLOUD_MODE_FLAT) {
+        float2 span = volumeSpan(air.y, dir, p);
+        if (span.y <= span.x) return 0.0;
+        float3 q = air + dir * (0.5 * (span.x + span.y));
+        return volumeDensity(q, volumeHeight(q, air, p), true, p).y;
+    }
+#endif
+    if (abs(dir.y) < 1.0e-4) return 0.0;
+    float t = (p.bottom - air.y) / dir.y;
+    if (t <= 0.0) return 0.0;
+    float3 q = air + dir * t;
+    float2 centre = (floor((q.xz + p.flatFrac) / FLAT_CELL) + 0.5) * FLAT_CELL - p.flatFrac;
+    return flatCellDensity(centre, p);
 }
 
-// Entry point for NEE: the receiver is in rebased world space, the deck lives in absolute height.
+// Entry point for NEE: the receiver is in rebased world space, the layer lives in absolute height.
 public float itrpCloudShadow(WorldPush w, float3 receiver, float3 light) {
-    uint mode = (w.flags >> WORLD_CLOUD_MODE_SHIFT) & WORLD_CLOUD_MODE_MASK;
-    if (mode == 0u || light.y <= 0.001) return 1.0;
-    return itrpVolumeShadow(w, itrpAirSpace(w, receiver), w.cloudWorld.xyz, light);
+#ifdef CAUSTICA_FLAT_CLOUD_PATH
+    // This record draws the flat layer only, so the deck's shadow field is not compiled into it.
+    if (light.y <= 0.001) return 1.0;
+    return itrpFlatShadow(itrpAirSpace(w, receiver), light, itrpVolumeParams(w));
+#else
+    uint mode = itrpCloudMode(w);
+    if (mode == WORLD_CLOUD_MODE_OFF || light.y <= 0.001) return 1.0;
+    float3 air = itrpAirSpace(w, receiver);
+    return mode == WORLD_CLOUD_MODE_FLAT
+            ? itrpFlatShadow(air, light, itrpVolumeParams(w))
+            : itrpVolumeShadow(w, air, w.cloudWorld.xyz, light);
+#endif
 }
 
 // ---- Air fog ---------------------------------------------------------------------------------
@@ -380,8 +675,8 @@ public float itrpCloudShadow(WorldPush w, float3 receiver, float3 light) {
 // cave stays clear:
 //   * a uniform height fog whose single scatter point is drawn from a truncated exponential
 //     (variance-free for homogeneous transmittance, and cheap: one light probe per segment),
-//   * a patchy band of drifting wisps between two heights ("sea of clouds"): 12 exponentially
-//     spaced steps whose density is thresholded out of value noise, lit by the sky ambient and a
+//   * a patchy band of drifting wisps between two heights ("sea of clouds"): exponentially spaced
+//     steps whose density is thresholded out of value noise, lit by the sky ambient and a
 //     forward-scattering sun lobe with its own self-shadow.
 
 float fogLatticeHash(float3 c) {
@@ -401,6 +696,19 @@ float fogValueNoise(float3 p) {
 
 // Average sky light for fog in-scatter: horizon ring plus zenith, from this frame's sky LUT so the
 // fog melts into the sky behind it instead of reading a different, warmer dome.
+// The dome the flat layer is lit by, in two taps instead of the fog's five. The fog averages the whole
+// horizon ring because every segment of a long march re-reads it; a flat sheet is shaded once per ray
+// that meets a cell, so it takes the pair that carries the colour: overhead, and the horizon on the
+// sun's side, where a low sun puts the light a cloud actually catches.
+float3 itrpFlatAmbient(SkyState state) {
+    float3 up = skyDome(skyViewLut, float3(0.0, 1.0, 0.0), state);
+    float2 side = state.sunDir.xz;
+    float reach = length(side);
+    side = reach > 1.0e-4 ? side / reach : float2(1.0, 0.0);
+    float3 low = skyDome(skyViewLut, float3(side.x * 0.96, 0.28, side.y * 0.96), state);
+    return max(up * 0.55 + low * 0.45, float3(0.0));
+}
+
 float3 itrpFogAmbientSky(SkyState state, float rain) {
     float3 sky = float3(0.0);
     for (uint i = 0u; i < 4u; i++) {
@@ -413,15 +721,20 @@ float3 itrpFogAmbientSky(SkyState state, float rain) {
 }
 
 // The sky's contribution to a fog segment: the horizon average, so distant terrain fades toward the
-// sky instead of turning dark grey. The sun's own in-scatter stays in itrpTransportMedium.
+// sky instead of turning dark grey. The sun's own in-scatter stays in itrpTransportMedium. The ring's
+// sample count is a frame-cost dial (volumeCost.z): the taps are spread over the full turn and weighted
+// by 1/count, so fewer of them keep the average's brightness and only coarsen its colour.
 float3 itrpFogHaze(SkyState state, float3 rd) {
     float cameraSky = saturate(worldPush.fogGate.x);
+    int samples = clamp(int(worldPush.volumeCost.z), 2, 16);
+    float turn = 6.2831853 / float(samples);
     float3 haze = float3(0.0);
-    for (uint i = 0u; i < 8u; i++) {
-        float a = float(i) * 0.78539816;
+    for (int i = 0; i < samples; i++) {
+        float a = float(i) * turn;
         haze += skyDome(skyViewLut, normalize(float3(cos(a), 0.12, sin(a))), state);
     }
-    return max(haze * 0.125, float3(0.0)) * (cameraSky * cameraSky * cameraSky * worldPush.fogControl.z);
+    return max(haze * (1.0 / float(samples)), float3(0.0))
+            * (cameraSky * cameraSky * cameraSky * worldPush.fogControl.z);
 }
 
 // One point-light sample of air single scattering. Bounded visual approximation, not a multiple-
@@ -494,7 +807,7 @@ public float3 itrpFogTransmittance(float3 ro, float3 rd, float distance) {
 // pixel. A segment ending inside the clear bubble around the player adds nothing and returns early.
 public void itrpFogLayer(float3 roRebased, float3 rd, float distance, inout float3 throughput,
                          inout float3 radiance, inout uint seed) {
-    // The no-march twin compiles the band's 12-step march out entirely, so a frame that selects that
+    // The no-march twin compiles the band's march out entirely, so a frame that selects that
     // record does not pay its registers. The uniform fog still applies — it is one sample, not a march —
     // so the record is a fog-only tier rather than a fog-free one.
 #if !defined(CAUSTICA_NO_MARCH_PATH)
@@ -539,14 +852,16 @@ public void itrpFogLayer(float3 roRebased, float3 rd, float distance, inout floa
         sun *= itrpCloudShadow(worldPush, ro + rd * (0.5 * (t0 + t1)), celestialLight.dir);
     }
 
-    const int STEPS = 12;
+    // The band's step budget is a frame-cost dial (volumeCost.w). The spacing below is normalized to the
+    // count, so changing it moves how finely the band is resolved and not how thick it reads.
+    int steps = clamp(int(worldPush.volumeCost.w), 2, 32);
     float jitter = rndf(seed);
     float span = t1 - t0;
     float3 T = float3(1.0);
     float prevT = 0.0;
     float invC = 1.0 / coverage;
-    for (int i = 0; i < STEPS; i++) {
-        float u = (float(i) + jitter) / float(STEPS);
+    for (int i = 0; i < steps; i++) {
+        float u = (float(i) + jitter) / float(steps);
         float tt = span * (exp2(u * 3.46) - 1.0) * 0.1; // 0..span along an exponential spacing
         float dt = tt - prevT;
         prevT = tt;

@@ -140,6 +140,7 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex, bool first
     bool fogOn = (worldPush.flags & WORLD_FLAG_FOG) != 0u; // air fog on this segment
     bool waterFogOn = (worldPush.flags & WORLD_FLAG_WATER_FOG) != 0u; // the body's own in-scatter
     bool edgeFadeOn = (worldPush.flags & WORLD_FLAG_EDGE_FADE) != 0u; // the render edge's dissolve
+    bool lodFadeOn = worldPush.lodFade.x > 0.0; // the traced LOD field's own far end
     // Set when the path crosses a dielectric interface: the air segment right behind the glass also
     // carries fog, which is what keeps aerial perspective alive when looking through panes. Consumed
     // by the next fog evaluation, and kept alive across a crossing's own (non-air) segment.
@@ -206,16 +207,21 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex, bool first
         uint cullMask = bounce == 0 ? CULL_PRIMARY
                 : (showCelestial ? CULL_SECONDARY | CULL_SPECULAR : CULL_SECONDARY);
         bool firstSegment = bounce == seg.bounce;
+        // The camera segment of a half-resolution-deck frame takes its cloud layer from cloud_half.rgen's
+        // image. Every sample of that segment traces the same ray, so they all read the same texel; deeper
+        // segments keep their own march, which is the only thing that describes their direction.
+        bool cloudExternal = firstSegment && seg.bounce == 0
+                && (worldPush.flags & WORLD_FLAG_CLOUD_HALF) != 0u;
 #ifdef CAUSTICA_ENABLE_EXT_SER
         // SER lifetime phase: keep paths that are not roulette-eligible, paths that may terminate via
         // roulette, and paths guaranteed to end at the bounce cap in separate coherence groups. With
         // the roulette switched off no path is ever roulette-terminated, so group 1 stays empty.
         uint pathPhaseHint = bounce >= maxBounces ? 2u : (rrOn && bounce >= rrStart ? 1u : 0u);
         traceRadianceReordered(cullMask, ro, 0.0, rd, 10000.0,
-                               showCelestial, rayConeWidth, rayConeSpread, pathPhaseHint);
+                               showCelestial, rayConeWidth, rayConeSpread, pathPhaseHint, cloudExternal);
 #else
         traceRadiance(cullMask, ro, 0.0, rd, 10000.0,
-                      showCelestial, rayConeWidth, rayConeSpread, false);
+                      showCelestial, rayConeWidth, rayConeSpread, false, cloudExternal);
 #endif
 
         if (payload.hitT < 0.0) {
@@ -348,12 +354,15 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex, bool first
         // what survives while the sky fills the rest. It runs on every segment rather than the first one
         // only, because a mirror or a refraction of the far world has to lose the same edge the direct view
         // does. A segment that escaped to the sky needs no check of its own: fading sky toward sky is a
-        // no-op by construction.
-        if (CAUSTICA_VOLUME_PATH && edgeFadeOn && segmentIsAir) {
-            // A LOD hit IS the far field the fade exists to hand off to — dissolving it would erase the
-            // Distant Horizons terrain the fade's sky was standing in for (see PAYLOAD_LOD).
+        // no-op by construction. It reads no fog or cloud state, so it stays out of the volume switch and
+        // compiles into every raygen tier, the volume-free twins included.
+        if ((edgeFadeOn || lodFadeOn) && segmentIsAir) {
+            // Two separate fades, and a hit reads exactly one of them: LOD terrain only the LOD fade, the
+            // traced world only the render distance's. Each band is inert on a frame that does not push it
+            // (see PAYLOAD_LOD).
             float coverage = (payload.flags & PAYLOAD_LOD) != 0u
-                    ? 0.0 : edgeFadeCoverage(ro, rd, payload.hitT);
+                    ? lodFadeCoverage(ro, rd, payload.hitT)
+                    : (edgeFadeOn ? edgeFadeCoverage(ro, rd, payload.hitT) : 0.0);
             if (coverage > 0.0) {
                 // The bounce-0 segment is one ray shared by every sample, so its fill is evaluated once and
                 // carries no per-sample state; deeper segments each own their ray and add their own.
@@ -721,9 +730,14 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex, bool first
         // gathering emitters only when a continuation ray lands on one, which is the same trade the sun
         // NEE's depth gate makes. While RTXDI owns the visible surface's direct light, the bounce-0 vertex
         // skips this block: both estimators would otherwise add the same emitters, and only the deeper
-        // vertices, which RTXDI does not see, keep sampling them here.
+        // vertices, which RTXDI does not see, keep sampling them here. The skip follows
+        // seg.primarySurface, not hitDepth alone: a Fresnel reflection branch also starts at hitDepth 0,
+        // but its surface is one the guides never describe (the guides resolve the transmitted
+        // destination), so RTXDI adds nothing for it and suppressing its emitter RIS would leave the
+        // reflected image without the block light the RTXDI-off frame gives it.
         bool risActive = risOn && (!risTiered || risShadedDepth <= RIS_MAX_SHADED_DEPTH)
-                && !(hitDepth == 0 && (worldPush.flags & WORLD_FLAG_RTXDI_DI) != 0u);
+                && !(hitDepth == 0 && seg.primarySurface
+                        && (worldPush.flags & WORLD_FLAG_RTXDI_DI) != 0u);
         if (risActive) {
             float activeSss = hitDepth <= MAX_SSS_INDIRECT_DEPTH ? sss : 0.0;
             ReservoirPair r = risInitial(pix, hitPos, n, v, rd, diffAlb, F0, rough, false, activeSss,

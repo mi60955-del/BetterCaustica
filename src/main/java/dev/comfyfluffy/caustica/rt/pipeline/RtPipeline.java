@@ -221,6 +221,12 @@ public final class RtPipeline {
             binds.get(WORLD_INDIRECT_HALF_DEPTH).binding(WORLD_INDIRECT_HALF_DEPTH)
                     .descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
                     .descriptorCount(1).stageFlags(VK_SHADER_STAGE_RAYGEN_BIT_KHR);
+            // The half-resolution cloud deck: cloud_half.rgen writes it and the sky miss reads it back on
+            // the camera segment, so both stages have to see the binding.
+            binds.get(WORLD_CLOUD_HALF).binding(WORLD_CLOUD_HALF)
+                    .descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
+                    .descriptorCount(1)
+                    .stageFlags(VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_MISS_BIT_KHR);
             // Per-pixel volumetric diagnostics (debug views 10..13), written by the primary raygen only
             // when the frame's WorldPush carries WORLD_FLAG_VOLUME_DEBUG. Raygen-stage storage image like
             // the guides it sits beside.
@@ -572,6 +578,11 @@ public final class RtPipeline {
     public void setIndirectHalfImages(long radianceView, long depthView) {
         writeStorageImage(WORLD_INDIRECT_HALF, radianceView);
         writeStorageImage(WORLD_INDIRECT_HALF_DEPTH, depthView);
+    }
+
+    /** Bind the half-resolution cloud deck image the cloud pass writes and the sky miss reads. */
+    public void setCloudHalfImage(long imageView) {
+        writeStorageImage(WORLD_CLOUD_HALF, imageView);
     }
 
     /** Bind the per-pixel volumetric debug image the primary raygen writes on debug frames. */

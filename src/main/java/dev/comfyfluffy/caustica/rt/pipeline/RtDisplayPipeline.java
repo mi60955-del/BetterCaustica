@@ -185,12 +185,18 @@ public final class RtDisplayPipeline {
      *
      * <p>{@code lensStrength} scales the flare image added after bloom; 0 skips the fetch, which is
      * what the pass does when the lens chain is off and that image holds no valid contents.
+     *
+     * <p>{@code dropletStrength} is the rain drop field's density on the camera, 0 when the eye is
+     * dry; {@code dropletTime} is the field's own clock (frozen while the lens dries),
+     * {@code dropletDryTime} the seconds spent drying (the leftovers slide on at 35% less speed),
+     * and {@code dropletFade} fades the whole field out as the glass dries.
      */
     public void dispatch(VkCommandBuffer cmd, int width, int height, boolean hdrEnabled, int lutSize,
                          float gamma, float hdrPeakNits, boolean lookEnabled, int lookLutSize,
                          float bloomStrength, float lensStrength, boolean advancedGrading, float agxGain,
                          float agxSaturation, float agxContrast, float agxRange, boolean purkinjeEnabled,
-                         float purkinjeStrength) {
+                         float purkinjeStrength, float dropletStrength, float dropletTime,
+                         float dropletFade, float dropletDryTime) {
         try (MemoryStack stack = MemoryStack.stackPush(); RtDebugLabels.Scope ignored = RtDebugLabels.scope(ctx, cmd, "display compute")) {
             VK10.vkCmdBindPipeline(cmd, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, gpu.pipeline());
             VK10.vkCmdBindDescriptorSets(cmd, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, gpu.pipelineLayout(), 0, stack.longs(gpu.descriptorSet()), null);
@@ -198,7 +204,8 @@ public final class RtDisplayPipeline {
             new DisplayPushData(hdrEnabled ? 1 : 0, (float) lutSize, gamma, hdrPeakNits,
                     lookEnabled ? 1 : 0, (float) lookLutSize, bloomStrength,
                     advancedGrading ? 1 : 0, agxGain, agxSaturation, agxContrast, agxRange,
-                    purkinjeEnabled ? 1 : 0, purkinjeStrength, lensStrength).write(push);
+                    purkinjeEnabled ? 1 : 0, purkinjeStrength, lensStrength,
+                    dropletStrength, dropletTime, dropletFade, dropletDryTime).write(push);
             VK10.vkCmdPushConstants(cmd, gpu.pipelineLayout(), VK10.VK_SHADER_STAGE_COMPUTE_BIT, 0, push);
             VK10.vkCmdDispatch(cmd, (width + 15) / 16, (height + 15) / 16, 1);
         }
