@@ -312,6 +312,11 @@ public final class CausticaSettings {
             && CausticaConfig.Rt.Lens.HALO_ENABLED.value();
     private static final Supplier<Boolean> LENS_DIRT = () -> LENS_ENABLED.get()
             && CausticaConfig.Rt.Lens.DIRT_ENABLED.value();
+    // God rays: the whole group is inert with the switch off, and the strength/density/shape rows only
+    // mean anything while the pass runs.
+    private static final Supplier<Boolean> GOD_RAYS = () -> CausticaConfig.Rt.GodRays.ENABLED.value();
+    // Glare (physical lens scattering + flare complex): all child rows grey out under its master switch.
+    private static final Supplier<Boolean> GLARE_ENABLED = () -> CausticaConfig.Rt.Glare.ENABLED.value();
     // The lens's radius is what the far field blurs by, so the blur budget is only read while the lens
     // exists at all; the focus dial is only read while nothing is probing the view axis for it.
     private static final Supplier<Boolean> DOF_ENABLED =
@@ -377,6 +382,7 @@ public final class CausticaSettings {
     private static final Supplier<Boolean> FRAME_GENERATION = () -> CausticaConfig.Rt.Fg.ENABLED.value();
     private static final Supplier<Boolean> REFLEX = () -> CausticaConfig.Rt.Reflex.ENABLED.value();
     private static final Supplier<Boolean> SHARPEN = () -> CausticaConfig.Rt.Sharpen.ENABLED.value();
+    private static final Supplier<Boolean> MOTION_BLUR = () -> CausticaConfig.Rt.MotionBlur.ENABLED.value();
     private static final Supplier<Boolean> STILL_RESOLUTION = () -> CausticaConfig.Rt.Still.RESOLUTION_SWITCH.value();
     private static final Supplier<Boolean> STILL_DENOISE = () -> CausticaConfig.Rt.Still.DENOISE.value();
 
@@ -584,6 +590,27 @@ public final class CausticaSettings {
         count(out, Page.VOLUME, "fog-layer", "volume.fog-layer-steps", RT + "fogLayerSteps",
                 CausticaConfig.Rt.Volume.FOG_LAYER_STEPS, 2, 32, 1, Impact.HIGH,
                 Gate.under("volume.fog-layer", FOG_LAYER_ON));
+
+        // Screen-space god rays. The group sits on the volumetrics page because it draws the same thing
+        // the fog's sun term does, but it is a display-chain pass: it runs after DLSS-RR on the finished
+        // frame, so it costs no trace time and needs no volumetric switch.
+        toggle(out, Page.VOLUME, "shafts", "god-rays.enabled", RT + "godRays",
+                CausticaConfig.Rt.GodRays.ENABLED);
+        scaled(out, Page.VOLUME, "shafts", "god-rays.strength", RT + "godRaysStrength",
+                CausticaConfig.Rt.GodRays.STRENGTH, 0, 300, 5, 100.0, Unit.PERCENT, Impact.MEDIUM,
+                Gate.under("god-rays.enabled", GOD_RAYS));
+        scaled(out, Page.VOLUME, "shafts", "god-rays.density", RT + "godRaysDensity",
+                CausticaConfig.Rt.GodRays.DENSITY, 25, 100, 5, 100.0, Unit.PERCENT, Impact.LOW,
+                Gate.under("god-rays.enabled", GOD_RAYS));
+        scaled(out, Page.VOLUME, "shafts", "god-rays.decay", RT + "godRaysDecay",
+                CausticaConfig.Rt.GodRays.DECAY, 80, 100, 1, 100.0, Unit.PERCENT, Impact.LOW,
+                Gate.under("god-rays.enabled", GOD_RAYS));
+        count(out, Page.VOLUME, "shafts", "god-rays.resolution", RT + "godRaysResolution",
+                CausticaConfig.Rt.GodRays.RESOLUTION, 2, 16, 2, Impact.MEDIUM,
+                Gate.under("god-rays.enabled", GOD_RAYS));
+        count(out, Page.VOLUME, "shafts", "god-rays.samples", RT + "godRaysSamples",
+                CausticaConfig.Rt.GodRays.SAMPLES, 8, 96, 8, Impact.MEDIUM,
+                Gate.under("god-rays.enabled", GOD_RAYS));
         // ---- Sky & clouds: what is above the terrain -------------------------------------------------
         countWithReadout(out, Page.SKY, "clouds", "volume.cloud-mode", RT + "cloudMode",
                 CausticaConfig.Rt.Volume.CLOUD_MODE, 0, 2, 1, Impact.HIGH, Gate.OPEN,
@@ -649,9 +676,6 @@ public final class CausticaSettings {
         scaled(out, Page.SKY, "cloud-vol", "volume.cloud-vol-empty-step", RT + "volEmptyStep",
                 CausticaConfig.Rt.Volume.VOL_EMPTY_STEP, 100, 800, 25, 100.0, Unit.MULTIPLE,
                 Impact.HIGH, Gate.under("volume.cloud-mode", CLOUD_MARCHED));
-        count(out, Page.SKY, "cloud-vol", "volume.cloud-vol-bounce-steps", RT + "volBounceSteps",
-                CausticaConfig.Rt.Volume.VOL_BOUNCE_STEPS, 4, 48, 2, Impact.MEDIUM,
-                Gate.under("volume.cloud-mode", CLOUD_MARCHED));
         // The render edge's fade. It needs no density dial because there is no density: the coverage is a
         // blend weight toward the sky, so the opacity at the edge is the whole shape of the effect and the
         // render distance only decides where that edge sits.
@@ -728,6 +752,15 @@ public final class CausticaSettings {
         // parallax relief and the surface wetness sit here instead of inside the terrain streaming group or
         // the water group. 0 disables the march entirely, which is also the quickest way to tell a parallax
         // artifact apart from everything else on a surface.
+        scaled(out, Page.MATERIALS, "specular", "materials.specular-reflection", RT + "specularReflection",
+                CausticaConfig.Rt.Materials.SPECULAR_REFLECTION, 0, 400, 5, 100.0, Unit.PERCENT,
+                Impact.LOW);
+        scaled(out, Page.MATERIALS, "specular", "materials.specular-gloss", RT + "specularGloss",
+                CausticaConfig.Rt.Materials.SPECULAR_GLOSS, 25, 400, 5, 100.0, Unit.PERCENT,
+                Impact.LOW);
+        scaled(out, Page.MATERIALS, "specular", "materials.mirror-bounce", RT + "mirrorBounce",
+                CausticaConfig.Rt.Materials.MIRROR_BOUNCE, 0, 400, 5, 100.0, Unit.PERCENT,
+                Impact.MEDIUM);
         scaled(out, Page.MATERIALS, "parallax", "composite.parallax-depth", RT + "parallaxDepth",
                 CausticaConfig.Rt.Composite.PARALLAX_DEPTH, 0, 50, 1, 100.0, Unit.PERCENT, Impact.MEDIUM);
         cycled(out, Page.MATERIALS, "parallax", "materials.parallax-style", RT + "parallaxStyle",
@@ -949,6 +982,47 @@ public final class CausticaSettings {
                 CausticaConfig.Rt.Lens.DIRT_SCALE, 25, 400, 5, 100.0, Unit.PERCENT, Impact.LOW,
                 Gate.under("lens.dirt-enabled", LENS_DIRT));
 
+        // ---- Glare: physical lens scattering, halation and Ray-inspired flare complex ---------------
+        // Independent of the legacy lens group above: it owns an unthresholded pyramid and its own
+        // composite target, so the two can be A/B compared without touching existing bloom or flare.
+        Gate glareGate = Gate.under("glare.enabled", GLARE_ENABLED);
+        toggle(out, Page.LENS, "glare", "glare.enabled", RT + "glareEnabled",
+                CausticaConfig.Rt.Glare.ENABLED);
+        scaled(out, Page.LENS, "glare", "glare.strength", RT + "glareStrength",
+                CausticaConfig.Rt.Glare.STRENGTH, 0, 300, 5, 100.0, Unit.PERCENT, Impact.MEDIUM, glareGate);
+        scaled(out, Page.LENS, "glare", "glare.bloom", RT + "glareBloom",
+                CausticaConfig.Rt.Glare.BLOOM, 0, 200, 5, 100.0, Unit.PERCENT, Impact.LOW, glareGate);
+        scaled(out, Page.LENS, "glare", "glare.bloom-spread", RT + "glareBloomSpread",
+                CausticaConfig.Rt.Glare.BLOOM_SPREAD, 50, 95, 1, 100.0, Unit.PERCENT, Impact.LOW, glareGate);
+        scaled(out, Page.LENS, "glare", "glare.soft-focus", RT + "glareSoftFocus",
+                CausticaConfig.Rt.Glare.SOFT_FOCUS, 0, 100, 5, 100.0, Unit.PERCENT, Impact.LOW, glareGate);
+        scaled(out, Page.LENS, "glare", "glare.bloom-fog", RT + "glareBloomFog",
+                CausticaConfig.Rt.Glare.BLOOM_FOG, 0, 100, 5, 100.0, Unit.PERCENT, Impact.LOW, glareGate);
+        scaled(out, Page.LENS, "glare", "glare.veiling-glare", RT + "glareVeilingGlare",
+                CausticaConfig.Rt.Glare.VEILING_GLARE, 0, 200, 5, 100.0, Unit.PERCENT, Impact.LOW, glareGate);
+        scaled(out, Page.LENS, "glare", "glare.point-spread", RT + "glarePointSpread",
+                CausticaConfig.Rt.Glare.POINT_SPREAD, 0, 200, 5, 100.0, Unit.PERCENT, Impact.LOW, glareGate);
+        scaled(out, Page.LENS, "glare", "glare.halation", RT + "glareHalation",
+                CausticaConfig.Rt.Glare.HALATION, 0, 200, 5, 100.0, Unit.PERCENT, Impact.LOW, glareGate);
+        scaled(out, Page.LENS, "glare", "glare.starburst", RT + "glareStarburst",
+                CausticaConfig.Rt.Glare.STARBURST, 0, 300, 5, 100.0, Unit.PERCENT, Impact.MEDIUM, glareGate);
+        count(out, Page.LENS, "glare", "glare.blades", RT + "glareBlades",
+                CausticaConfig.Rt.Glare.BLADES, 3, 12, 1, Impact.LOW, glareGate);
+        scaled(out, Page.LENS, "glare", "glare.star-length", RT + "glareStarLength",
+                CausticaConfig.Rt.Glare.STAR_LENGTH, 20, 250, 5, 100.0, Unit.PERCENT, Impact.LOW, glareGate);
+        scaled(out, Page.LENS, "glare", "glare.ghosts", RT + "glareGhosts",
+                CausticaConfig.Rt.Glare.GHOSTS, 0, 300, 5, 100.0, Unit.PERCENT, Impact.MEDIUM, glareGate);
+        count(out, Page.LENS, "glare", "glare.coating", RT + "glareCoating",
+                CausticaConfig.Rt.Glare.COATING, 0, 2, 1, Impact.LOW, glareGate,
+                RT + "glareCoating.");
+        scaled(out, Page.LENS, "glare", "glare.streak", RT + "glareStreak",
+                CausticaConfig.Rt.Glare.STREAK, 0, 200, 5, 100.0, Unit.PERCENT, Impact.LOW, glareGate);
+        scaled(out, Page.LENS, "glare", "glare.screen-flare", RT + "glareScreenFlare",
+                CausticaConfig.Rt.Glare.SCREEN_FLARE, 0, 200, 5, 100.0, Unit.PERCENT, Impact.MEDIUM, glareGate);
+        count(out, Page.LENS, "glare", "glare.resolution", RT + "glareResolution",
+                CausticaConfig.Rt.Glare.RESOLUTION, 2, 8, 2, Impact.MEDIUM, glareGate,
+                RT + "glareResolution.");
+
         // ---- Depth of field: the traced camera's own lens, or a post-process stand-in ---------------
         // The traced mode sits beside the flare rather than with the post effects because it is not
         // one: the blur is sampled by the primary ray, so the light it softens has already reflected,
@@ -995,6 +1069,22 @@ public final class CausticaSettings {
                 Gate.under("dof.mode", DOF_ENABLED));
 
         // ---- Output: what happens to the finished frame ---------------------------------------------
+        // Motion blur is listed ahead of sharpening because that is the order it meets the image: the
+        // shutter gather runs on the scene-linear source before tone mapping, sharpening after it.
+        toggle(out, Page.OUTPUT, "motion-blur", "motion-blur.enabled", RT + "motionBlur",
+                CausticaConfig.Rt.MotionBlur.ENABLED);
+        scaled(out, Page.OUTPUT, "motion-blur", "motion-blur.camera-strength", RT + "motionBlurCameraStrength",
+                CausticaConfig.Rt.MotionBlur.CAMERA_STRENGTH, 0, 200, 5, 100.0, Unit.PERCENT, Impact.MEDIUM,
+                Gate.under("motion-blur.enabled", MOTION_BLUR));
+        scaled(out, Page.OUTPUT, "motion-blur", "motion-blur.object-strength", RT + "motionBlurObjectStrength",
+                CausticaConfig.Rt.MotionBlur.OBJECT_STRENGTH, 0, 200, 5, 100.0, Unit.PERCENT, Impact.LOW,
+                Gate.under("motion-blur.enabled", MOTION_BLUR));
+        count(out, Page.OUTPUT, "motion-blur", "motion-blur.samples", RT + "motionBlurSamples",
+                CausticaConfig.Rt.MotionBlur.SAMPLES, 8, 64, 4, Impact.MEDIUM,
+                Gate.under("motion-blur.enabled", MOTION_BLUR));
+        scaled(out, Page.OUTPUT, "motion-blur", "motion-blur.max-blur", RT + "motionBlurMaxBlur",
+                CausticaConfig.Rt.MotionBlur.MAX_BLUR, 1, 30, 1, 100.0, Unit.PERCENT, Impact.LOW,
+                Gate.under("motion-blur.enabled", MOTION_BLUR));
         toggle(out, Page.OUTPUT, "sharpen", "sharpen.enabled", RT + "sharpen",
                 CausticaConfig.Rt.Sharpen.ENABLED);
         scaled(out, Page.OUTPUT, "sharpen", "sharpen.amount", RT + "sharpenAmount",

@@ -34,18 +34,27 @@ SHADER_MAX_LOD = 2.0
 SHADER_WALL_GRADIENT = 0.15
 SHADER_SMOOTH_MIP_BIAS = 0.75
 SHADER_SMOOTH_WALL = 0.35
-SHADER_SHADOW_STEPS = 10
-SHADER_SHADOW_MIN_ELEVATION = 0.10
-SHADER_SHADOW_SOFTNESS = 0.15
-SHADER_SHADOW_BIAS = 0.02
+SHADER_SHADOW_STEPS = 16
+SHADER_SHADOW_MIN_ELEVATION = 0.02
+SHADER_SHADOW_FULL_ELEVATION = 0.08
+SHADER_SHADOW_SMOOTH_SOFTNESS = 0.15
+SHADER_SHADOW_SMOOTH_BIAS = 0.02
+SHADER_SHADOW_SHARP_SOFTNESS = 0.05
+SHADER_SHADOW_SHARP_BIAS = 0.01
+SHADER_SHADOW_REACH_SCALE = 1.0
 # NORMAL_AO_STRENGTH, same file.
 NORMAL_AO_STRENGTH = 0.5
 
-# ---- Defaults mirrored from CausticaConfig.java (test-pinned) -------------------------------
-DEFAULT_DEPTH_SCALE = 0.25  # Rt.Composite.PARALLAX_DEPTH, sprite-local UV (0.25 = LabPBR quarter block)
-DEFAULT_LAYERS_CAP = 32     # Rt.Materials.PARALLAX_LAYERS quality ceiling
+# ---- Config defaults mirrored from CausticaConfig.java, and preview defaults (test-pinned) ----
+# The game ships parallax off by default (depth 0, shadow off); the preview inspects the effect on,
+# so DEFAULT_* drives previews while CONFIG_DEFAULT_* pins CausticaConfig's shipped values.
+CONFIG_DEFAULT_DEPTH_SCALE = 0.0
+CONFIG_DEFAULT_LAYERS_CAP = 8
+CONFIG_DEFAULT_SHADOW = False
+DEFAULT_DEPTH_SCALE = 0.25  # LabPBR quarter block (matches what packs draw)
+DEFAULT_LAYERS_CAP = CONFIG_DEFAULT_LAYERS_CAP
 DEFAULT_STYLE = 1           # Rt.Materials.PARALLAX_STYLE_SHARP
-DEFAULT_SHADOW = True       # Rt.Materials.PARALLAX_SHADOW
+DEFAULT_SHADOW = True       # preview renders self-shadow on unless --no-shadow
 
 STYLE_SMOOTH = 0
 STYLE_SHARP = 1
@@ -130,32 +139,73 @@ def sample(mips: list[np.ndarray], uv: np.ndarray, lod) -> np.ndarray:
 
 # ---- The march (port of sampleParallax + parallaxShadow) ------------------------------------
 def resolve_style(style: int) -> dict:
-    # The offset itself is continuous in both styles: quantising it to the texel grid draws closed
-    # one-texel jump contours over any field whose crossing depth varies smoothly — on a steep
-    # multi-level pack texture those bands read as copies of the texture stacked at whole-texel depths.
     sharp = style == STYLE_SHARP
     return {
         "mip_bias": 0.0 if sharp else SHADER_SMOOTH_MIP_BIAS,
         "wall_scale": 1.0 if sharp else SHADER_SMOOTH_WALL,
+        "shadow_softness": (SHADER_SHADOW_SHARP_SOFTNESS if sharp else SHADER_SHADOW_SMOOTH_SOFTNESS),
+        "shadow_bias": SHADER_SHADOW_SHARP_BIAS if sharp else SHADER_SHADOW_SMOOTH_BIAS,
     }
 
 
-def sprite_texel_grid(lod: float) -> int:
+def sprite_texel_grid(lod: float, tex_size: int = TEXELS) -> int:
     """`spriteTexelGrid` with pageUvScale = 1: texels spanned at the LOD the shading reads at."""
-    return max(math.floor(TEXELS / 2.0 ** math.floor(lod) + 0.5), 1)
+    return max(math.floor(tex_size / 2.0 ** math.floor(lod) + 0.5), 1)
+
+
+def parallax_shadow(field_mips: list[np.ndarray], start_uv: np.ndarray, start_depth: np.ndarray,
+                    lod: float, reach: float, st: dict,
+                    light_ts: np.ndarray) -> np.ndarray:
+    """Vectorised port of parallaxShadow. `light_ts` is (..., 3), broadcastable over the pixel grid,
+    so both one directional light and a per-pixel point-light direction field can be walked.
+    Sixteen equal-depth steps on the continuous filtered field, styled by softness and bias.
+    """
+    lz = light_ts[..., 2]
+    shape = np.broadcast_shapes(start_depth.shape, lz.shape)
+    out = np.ones(shape, np.float32)
+    eligible = (start_depth > 1.0e-4) & (lz > SHADER_SHADOW_MIN_ELEVATION)
+    if not eligible.any():
+        return out
+
+    lx = np.broadcast_to(light_ts[..., 0], shape)
+    ly = np.broadcast_to(light_ts[..., 1], shape)
+    lz = np.broadcast_to(lz, shape)
+    sdepth = np.broadcast_to(start_depth, shape)
+    suv0 = np.broadcast_to(start_uv, shape + (2,))
+    lat_x = (lx / np.maximum(lz, 1.0e-6)) * reach
+    lat_y = (ly / np.maximum(lz, 1.0e-6)) * reach
+
+    softness = st["shadow_softness"]
+    bias = st["shadow_bias"]
+    sh = np.ones(shape, np.float32)
+    n = float(SHADER_SHADOW_STEPS)
+    for i in range(1, SHADER_SHADOW_STEPS + 1):
+        climbed = sdepth * (float(i) / n)
+        sx = np.mod(suv0[..., 0] + lat_x * climbed, 1.0)
+        sy = np.mod(suv0[..., 1] + lat_y * climbed, 1.0)
+        field = 1.0 - sample(field_mips, np.stack([sx, sy], axis=-1), lod)
+        blocked = (sdepth - climbed - field - bias) / softness
+        sh = np.minimum(sh, 1.0 - np.clip(blocked, 0.0, 1.0))
+
+    ramp = smoothstep(SHADER_SHADOW_MIN_ELEVATION, SHADER_SHADOW_FULL_ELEVATION, lz)
+    sh = lerp(1.0, sh, ramp)
+    return np.where(eligible, sh, 1.0).astype(np.float32)
 
 
 def march(field_mips: list[np.ndarray], uv0: np.ndarray, vts: np.ndarray, lod: float,
           depth_scale: float = DEFAULT_DEPTH_SCALE, layers_cap: int = DEFAULT_LAYERS_CAP,
           style: int = DEFAULT_STYLE, max_lod: float = MAX_MIP,
-          light_ts=None, shadow_on: bool = True) -> dict:
-    """Vectorised port of the hit shader's relief walk over one sprite.
+          light_ts=None, shadow_on: bool = True,
+          shadow_reach_scale: float | None = None) -> dict:
+    """Vectorised port of the hit shader's sampleParallax + parallaxShadow over one sprite.
 
     `uv0` is (H, W, 2) sprite-local UV and `vts` (H, W, 3) the view direction in tangent space
-    (surface toward the viewer). `lod` is the scalar material LOD the shading reads at; the walk
-    itself can land on a coarser `march_lod` per pixel when the travel outruns the layer budget.
+    (surface toward the viewer). `light_ts` is a (3,) tangent-space light direction or an (H, W, 3)
+    per-pixel direction field (point lights). `shadow_reach_scale` is an experiment multiplier on the
+    lateral shadow span; 1.0 is the shader's coupling to `reach`.
     """
     st = resolve_style(style)
+    tex_size = int(field_mips[0].shape[0])
     slope_x = vts[..., 0] / np.maximum(np.abs(vts[..., 2]), SHADER_MIN_VIEW_Z)
     slope_y = vts[..., 1] / np.maximum(np.abs(vts[..., 2]), SHADER_MIN_VIEW_Z)
 
@@ -163,7 +213,7 @@ def march(field_mips: list[np.ndarray], uv0: np.ndarray, vts: np.ndarray, lod: f
     reach = depth_scale * lod_fade
     active = reach > 1.0e-5
 
-    grid = sprite_texel_grid(lod)
+    grid = sprite_texel_grid(lod, tex_size)
     cap = min(max(int(layers_cap), SHADER_MIN_LAYERS), SHADER_MAX_LAYERS)
     march_lod = min(lod + st["mip_bias"], max_lod)
 
@@ -207,7 +257,6 @@ def march(field_mips: list[np.ndarray], uv0: np.ndarray, vts: np.ndarray, lod: f
         flat_land = cont & ~wall_land & (field <= b)
         landed |= wall_land | flat_land
         wall_hit |= wall_land
-        # the shadow climbs from the landed column's ceiling — the top of the struck face
         hit_depth = np.where(wall_land | flat_land, field, hit_depth)
         step = cont & ~wall_land & ~flat_land
         if not step.any():
@@ -225,43 +274,32 @@ def march(field_mips: list[np.ndarray], uv0: np.ndarray, vts: np.ndarray, lod: f
         prev_field = np.where(step, field, prev_field)
         field = np.where(step, column_depth(tex_x, tex_y), field)
 
-    # A ray that never left its starting column (a face-on view) or ran out of budget keeps the flat
-    # mapping; a landed one shades its reached column's texel centre.
+    # A landed ray that left its column shades the reached texel centre; a face-on landing or an
+    # out-of-budget ray keeps localUv. (Faces-on still run the shadow walk; budget-outs return untouched.)
     moved = (last_mx != 0.0) | (last_my != 0.0)
-    quantized = landed & moved
-    displaced = np.where(quantized[..., None],
-                         np.mod(np.stack([(tex_x + 0.5) / grid, (tex_y + 0.5) / grid], axis=-1), 1.0),
-                         uv0)
+    landed_moved = landed & moved
+    cell_centre = np.mod(np.stack([(tex_x + 0.5) / grid, (tex_y + 0.5) / grid], axis=-1), 1.0)
+    displaced = np.where(landed_moved[..., None], cell_centre, uv0)
     offset = displaced - uv0
     offset = offset - np.round(offset)   # the shortest signed difference across the wrap seam
 
-    # A wall is the face the ray crossed to enter the reached column, facing back along that
-    # boundary's own axis; its strength is the height step across the face.
     wall_amount = np.where(wall_hit,
                            smoothstep(SHADER_WALL_GRADIENT * 0.33, SHADER_WALL_GRADIENT,
                                       np.abs(field - prev_field)) * st["wall_scale"], 0.0)
     wall_dir = np.where(wall_hit[..., None], -np.stack([last_mx, last_my], axis=-1), 0.0)
 
-    # Directional self-shadow through the same field, walked from the landed texel up to the surface
-    # plane. Light at or below the elevation floor stays unshadowed: the traced sun shadow owns that
-    # transition.
     shadow = np.ones_like(t)
-    if shadow_on and light_ts is not None:
-        lz = float(light_ts[2])
-        eligible = quantized & (hit_depth > 1.0e-4) & (lz > SHADER_SHADOW_MIN_ELEVATION)
-        if eligible.any():
-            lateral = np.stack([light_ts[0] / lz * reach, light_ts[1] / lz * reach], axis=-1)
-            step_depth = hit_depth / float(SHADER_SHADOW_STEPS)
-            sh = np.ones_like(t)
-            for i in range(1, SHADER_SHADOW_STEPS + 1):
-                climbed = step_depth * float(i)
-                sample_uv = displaced + lateral * climbed[..., None]
-                sf = 1.0 - sample(field_mips, sample_uv, march_lod)
-                blocked = (hit_depth - climbed - sf - SHADER_SHADOW_BIAS) / SHADER_SHADOW_SOFTNESS
-                sh = np.minimum(sh, 1.0 - np.clip(blocked, 0.0, 1.0))
-            sh = lerp(1.0, sh, smoothstep(SHADER_SHADOW_MIN_ELEVATION,
-                                          SHADER_SHADOW_MIN_ELEVATION * 2.0, lz))
-            shadow = np.where(eligible, sh, 1.0)
+    if shadow_on and light_ts is not None and reach > 1.0e-5:
+        scale = SHADER_SHADOW_REACH_SCALE if shadow_reach_scale is None else shadow_reach_scale
+        light_arr = np.asarray(light_ts, dtype=np.float32)
+        if light_arr.shape == (3,):
+            light_arr = light_arr[None, None, :]
+        # Every landed pixel walks from its landed column's centre and ceiling depth, so all pixels
+        # on one texel column share one shadow value; only pixels that landed are eligible.
+        walk_uv = np.where(landed[..., None], cell_centre, uv0)
+        walk_depth = np.where(landed, hit_depth, 0.0)
+        shadow = parallax_shadow(field_mips, walk_uv, walk_depth, march_lod,
+                                 reach * scale, st, light_arr)
 
     return {
         "uv": displaced,
@@ -275,7 +313,8 @@ def march(field_mips: list[np.ndarray], uv0: np.ndarray, vts: np.ndarray, lod: f
         "wall_dir": wall_dir,
         "shadow": shadow,
         "surface_depth": 1.0 - sample(field_mips, displaced, march_lod),
-        "crossed": quantized,
+        "crossed": landed_moved,
+        "landed": landed,
     }
 
 
@@ -293,6 +332,7 @@ def untouched(uv0: np.ndarray) -> dict:
         "shadow": np.ones((h, w), np.float32),
         "surface_depth": np.zeros((h, w), np.float32),
         "crossed": np.zeros((h, w), bool),
+        "landed": np.zeros((h, w), bool),
     }
 
 
@@ -392,6 +432,23 @@ def material_ratchet() -> dict:
     return _labpbr(1.0 - depth, albedo=albedo)
 
 
+def material_brickwall() -> dict:
+    """Running-bond brick wall on a 16x16 sprite: 4 rows of 4-texel bricks with a 1-texel mortar
+    groove at depth 0.5, alternate rows offset by half a brick so both axis directions carry walls."""
+    field = np.zeros((TEXELS, TEXELS), np.float32)
+    albedo = np.full((TEXELS, TEXELS, 3), (0.58, 0.24, 0.18), np.float32)
+    for y in range(TEXELS):
+        row = y // 4
+        offset = 0 if row % 2 == 0 else 4
+        for x in range(TEXELS):
+            mortar_h = (y % 4 == 0)
+            mortar_v = ((x + offset) % 8 == 0)
+            if mortar_h or mortar_v:
+                field[y, x] = 0.5
+                albedo[y, x] = (0.42, 0.41, 0.39)
+    return _labpbr(1.0 - field, albedo=albedo)
+
+
 MATERIALS = {
     "stair4": material_stair4,
     "ramp": material_ramp,
@@ -400,6 +457,7 @@ MATERIALS = {
     "groove": material_groove,
     "dune": material_dune,
     "ratchet": material_ratchet,
+    "brickwall": material_brickwall,
 }
 
 
@@ -477,7 +535,11 @@ def sun_tangent(elevation_deg: float, azimuth_deg: float) -> np.ndarray:
 # ---- Shading (illustrative Lambert; the march itself is the exact part) ---------------------
 def shade(mat: dict, mips: dict, res: dict, vts: np.ndarray, light: np.ndarray,
           lod: float, ambient: float = 0.35) -> np.ndarray:
-    """Albedo at the displaced UV under a Lambert sun, with walls and self-shadow folded in."""
+    """Lambert stand-in for the current pipeline: `shadow` multiplies only the directional term.
+
+    Ambient stays outside `shadow` because the shader sends relief visibility to the celestial NEE
+    transmittance on payload.flags, not into albedo.
+    """
     nxy = np.stack([sample(mips["normal_x"], res["uv"], lod),
                     sample(mips["normal_y"], res["uv"], lod)], axis=-1)
     nxy = nxy * 2.0 - 1.0
@@ -709,19 +771,23 @@ def run_checks() -> list[dict]:
     dune = float(d["res"]["wall_amount"][d["valid"]].max())
     record("wall-response", stair > 0.85 and dune < 0.3, f"stair max wall {stair:.2f}, dune max wall {dune:.3f}")
 
-    # 7. Self-shadow: the deep treads shade when the sun comes across them, not along them, and a
-    #    sun at the elevation floor casts nothing (the traced sun shadow owns that transition). The
-    #    walk starts at each landed column's ceiling, so contact shading follows the staircase.
+    # 7. Self-shadow: deep treads shade when light crosses them, not along them; a sun right on the
+    #    horizon (below MIN_ELEVATION) casts nothing; a raking 8° sun above FULL_ELEVATION keeps its
+    #    full-length shadow rather than being cut off by the elevation gate.
     across = run_case("stair4", "tilt30", shadow_on=True, sun_elevation=40.0, sun_azimuth=0.0)
     a_sh = across["res"]["shadow"][across["valid"]]
     along = run_case("stair4", "tilt30", shadow_on=True, sun_elevation=40.0, sun_azimuth=90.0)
     l_sh = along["res"]["shadow"][along["valid"]]
-    low = run_case("stair4", "tilt30", shadow_on=True, sun_elevation=3.0, sun_azimuth=0.0)
-    lo_sh = low["res"]["shadow"][low["valid"]]
+    horizon = run_case("stair4", "tilt30", shadow_on=True, sun_elevation=1.0, sun_azimuth=0.0)
+    h_sh = horizon["res"]["shadow"][horizon["valid"]]
+    raking = run_case("stair4", "tilt30", shadow_on=True, sun_elevation=8.0, sun_azimuth=0.0)
+    r_sh = raking["res"]["shadow"][raking["valid"]]
     record("self-shadow", float(a_sh.min()) < 0.3 and np.mean(a_sh < 0.9) > 0.05
-           and np.percentile(l_sh, 5) > 0.99 and float(lo_sh.min()) > 0.999,
+           and np.percentile(l_sh, 5) > 0.99 and float(h_sh.min()) > 0.999
+           and float(r_sh.min()) < 0.3,
            f"across min {a_sh.min():.3f} shadowed {np.mean(a_sh < 0.9):.3f}, "
-           f"along p05 {np.percentile(l_sh, 5):.3f}, low-sun min {lo_sh.min():.3f}")
+           f"along p05 {np.percentile(l_sh, 5):.3f}, horizon min {h_sh.min():.3f}, "
+           f"8deg raking min {r_sh.min():.3f}")
 
     # 8. Tiling: field samples wrap across the sprite border (a block texture repeats per face, so
     #    the wrapped texel is what the neighbouring face shows), and the reach holds full strength to
@@ -731,7 +797,7 @@ def run_checks() -> list[dict]:
     #    also required to reach the border band: the DDA quantizes there like anywhere else.
     mips = material_mips(MATERIALS["stair4"]())
     probe = float(sample(mips["alpha"], np.array([[[-0.02, 0.5]]], np.float32), 0.0)[0, 0])
-    c = run_case("stair4", "grazing", style=STYLE_SHARP)
+    c = run_case("stair4", "grazing", style=STYLE_SHARP, layers_cap=SHADER_MAX_LAYERS)
     edge = np.minimum(c["uv0"][..., 0], 1.0 - c["uv0"][..., 0]) < 2.0 / 16.0
     border_crossed = float(np.mean(c["res"]["crossed"][c["valid"] & edge]))
     record("tiling", probe < 0.1 and border_crossed > 0.5,
@@ -763,7 +829,7 @@ def main() -> None:
                         help="comma list of: " + ",".join(DEBUG_VIEWS))
     parser.add_argument("--style", default="sharp", choices=["sharp", "smooth"])
     parser.add_argument("--depth", type=float, default=DEFAULT_DEPTH_SCALE,
-                        help="parallaxDepth in sprite-local UV (game default 0.25, settings UI 25%%)")
+                        help="parallaxDepth in sprite-local UV (game default 0 = off; 0.25 = LabPBR quarter block)")
     parser.add_argument("--layers", type=int, default=DEFAULT_LAYERS_CAP, help="quality cap, 8..64")
     parser.add_argument("--no-shadow", action="store_true")
     parser.add_argument("--lod", type=float, default=None, help="override the view's material LOD")

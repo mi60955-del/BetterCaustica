@@ -111,7 +111,7 @@
 	"caustica.options.rt.spp": "每像素采样数",
 	"caustica.options.rt.spp.tooltip": "性能影响：§c非常高§f\n每帧对每个像素进行的路径追踪采样数",
 	"caustica.options.rt.maxBounces": "路径反弹次数",
-	"caustica.options.rt.maxBounces.tooltip": "性能影响：§e中§f\n主命中之后的二级路径追踪反弹最大次数",
+	"caustica.options.rt.maxBounces.tooltip": "性能影响：中\n主命中之后的二级路径追踪反弹最大次数",
 	"caustica.options.rt.clampDirect": "钳制直接光",
 	"caustica.options.rt.clampDirect.tooltip": "限制直接光在相机射线命中的表面上最多能加多少，做法与 Cycles 的 Sample Clamp Direct 相同：亮度超过该值三倍的贡献会被压到该值，色相保持不变。这个数字与静帧渲染累积所用的单位一致，所以白天和夜晚含义相同。0 为关闭。调高它可去掉静帧渲染中单个亮采样留下的孤立白点，代价是超过上限的真实高光也一并变暗。",
 	"caustica.options.rt.clampIndirect": "钳制间接光",

@@ -60,11 +60,17 @@ that carries no fog/water code — that code costs registers, and registers cost
 on a 6 GB laptop. Keep them compiling when the world shaders change.
 
 Each tier also has a no-march twin (`primary_no_march.rgen.spv` / `indirect_no_march.rgen.spv`, the
-no-cloud and shadow-only twins, and the SER variants) from `-DCAUSTICA_NO_MARCH_PATH`: the fog's
-heterogeneous integrator compiled out. The renderer dispatches them whenever `volume.fog-march` is off,
-so a closed-form fog frame does not pay the marched tier's registers (~5 ms at 1080p in the reference
-scene). The dispatch pairing lives in `RtComposite` next to the `RAYGEN_*` constants — keep the record
-order and both sides in step.
+no-cloud and shadow-only twins, the flat twins, and the SER variants) from `-DCAUSTICA_NO_MARCH_PATH`:
+only `itrpFogLayer` (the patchy band's march) is compiled out, while the uniform height fog's
+closed form stays in. The renderer dispatches them whenever `fogMarchOn` in `RtComposite` is false
+(`volume.fog` off, `volume.fog-layer` at 0, or a volume debug view on), so a height-fog frame that does
+not march the band does not pay the march's registers (~5 ms at 1080p in the reference scene). Fused
+(`monolithic`) records have no no-march twin and yield to the two-pass pair on those frames. Volume
+integrals (fog, rain fog, water in-scatter) run on the camera segment only, water's sun lobe traces no
+shadow ray, and visible clouds composite only on the camera segment's sky miss
+(`PAYLOAD_SKY_CLOUDS`); non-primary rays never march the deck or integrate air fog. The dispatch
+pairing lives in `RtComposite` next to the `RAYGEN_*` constants — keep the record order and both sides
+in step.
 
 `RtGpuTiming` (`-Dcaustica.rt.gpuTiming=true`) writes per-pass GPU timestamps to
 `rt-frame-stats/gpu.csv`. The CPU-side stages in `frame.csv` say nothing about a GPU-bound pass.

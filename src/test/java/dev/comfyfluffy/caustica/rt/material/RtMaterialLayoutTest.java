@@ -46,12 +46,15 @@ final class RtMaterialLayoutTest {
         // frame-constant scalars the material path reads (surface wetness, the parallax depth cap, the
         // parallax layer budget, the packed material switches, the parallax style), the puddle field's
         // anchor/coverage vec4, the indirect trace's counter buffer address, RTXDI's reservoir and
-        // neighbour-offset addresses plus the neighbour mask and sample budget. The payload is 160 bytes.
-        assertEquals(160, WorldPushConstantsData.BYTE_SIZE);
+        // neighbour-offset addresses plus the neighbour mask and sample budget, and the opaque
+        // material's specular reflection and gloss, and the mirror bounce light strength. The payload
+        // is 176 bytes.
+        assertEquals(176, WorldPushConstantsData.BYTE_SIZE);
         ByteBuffer data = ByteBuffer.allocateDirect(WorldPushConstantsData.BYTE_SIZE)
                 .order(ByteOrder.nativeOrder());
         new WorldPushConstantsData(1L, 2L, 3L, 4L, 5L, 6L, 7L, 8L, 9L, 10L, 11L, 12, 0.25f, 0.5f, 13, 15,
-                1, new WorldPushConstantsData.Float4(16f, 17f, 0.75f, 0f), 21L, 22L, 23L, 24, 25)
+                1, new WorldPushConstantsData.Float4(16f, 17f, 0.75f, 0f), 21L, 22L, 23L, 24, 25,
+                2.0f, 1.5f, 1.25f)
                 .write(data);
         assertEquals(4L, data.getLong(24));  // materialTableAddr
         assertEquals(5L, data.getLong(32));  // lightBufAddr
@@ -73,6 +76,9 @@ final class RtMaterialLayoutTest {
         assertEquals(23L, data.getLong(144));   // rtxdiNeighborOffsetAddr
         assertEquals(24, data.getInt(152));     // rtxdiNeighborOffsetMask
         assertEquals(25, data.getInt(156));     // rtxdiSamples
+        assertEquals(2.0f, data.getFloat(160));  // specularReflection
+        assertEquals(1.5f, data.getFloat(164));  // specularGloss
+        assertEquals(1.25f, data.getFloat(168)); // mirrorBounceStrength
     }
 
     /**

@@ -148,6 +148,16 @@ void probeLensFlarePush(uint3 id : SV_DispatchThreadID) {
     }
 }
 
+[[vk::push_constant]] GodRaysPush godRaysPushProbe;
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void probeGodRaysPush(uint3 id : SV_DispatchThreadID) {
+    if (id.x == 0xFFFFFFFFu) {
+        float sink = godRaysPushProbe.sunUv.x + godRaysPushProbe.sunStrength
+                + godRaysPushProbe.density + float(godRaysPushProbe.samples);
+    }
+}
+
 [[vk::push_constant]] DofPostGatherPush dofPostGatherPushProbe;
 [shader("compute")]
 [numthreads(1, 1, 1)]
@@ -197,5 +207,47 @@ void probeNeeAtBakePush(uint3 id : SV_DispatchThreadID) {
     if (id.x == 0xFFFFFFFFu) {
         float sink = float(neeAtBakePushProbe.phase) + neeAtBakePushProbe.invGlobalPowerSum
                 + float(neeAtBakePushProbe.translationCount);
+    }
+}
+
+[[vk::push_constant]] MotionBlurPush motionBlurPushProbe;
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void probeMotionBlurPush(uint3 id : SV_DispatchThreadID) {
+    if (id.x == 0xFFFFFFFFu) {
+        float sink = motionBlurPushProbe.invCurViewProj[0][0] + motionBlurPushProbe.prevViewProj[3][3]
+                + motionBlurPushProbe.camDelta.x + motionBlurPushProbe.displayTexels.x
+                + motionBlurPushProbe.renderTexels.y + motionBlurPushProbe.cameraStrength
+                + motionBlurPushProbe.objectStrength + motionBlurPushProbe.maxBlurPixels
+                + float(motionBlurPushProbe.samples);
+    }
+}
+
+[[vk::push_constant]] GlareDownsamplePush glareDownsamplePushProbe;
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void probeGlareDownsamplePush(uint3 id : SV_DispatchThreadID) {
+    if (id.x == 0xFFFFFFFFu) {
+        float sink = float(glareDownsamplePushProbe.prefilter) + glareDownsamplePushProbe.maxValue;
+    }
+}
+
+[[vk::push_constant]] GlareScreenPush glareScreenPushProbe;
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void probeGlareScreenPush(uint3 id : SV_DispatchThreadID) {
+    if (id.x == 0xFFFFFFFFu) {
+        float sink = glareScreenPushProbe.sunUv.x + glareScreenPushProbe.starGain
+                + float(glareScreenPushProbe.blades) + glareScreenPushProbe.tanHalfFovY;
+    }
+}
+
+[[vk::push_constant]] GlareCompositePush glareCompositePushProbe;
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void probeGlareCompositePush(uint3 id : SV_DispatchThreadID) {
+    if (id.x == 0xFFFFFFFFu) {
+        float sink = glareCompositePushProbe.sunUv.x + glareCompositePushProbe.strength
+                + float(glareCompositePushProbe.coating) + glareCompositePushProbe.fNumber;
     }
 }

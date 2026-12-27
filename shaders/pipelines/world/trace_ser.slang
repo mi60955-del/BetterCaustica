@@ -19,9 +19,10 @@ import trace;
 // leaves only these two words spanning the reorder.
 public void traceRadianceReordered(uint cullMask, float3 ro, float tmin, float3 rd, float tmax,
                             bool showCelestial, float rayConeWidth, float rayConeSpread,
-                            uint pathPhaseHint, bool cloudExternal) {
+                            uint pathPhaseHint, bool cloudExternal, bool skyClouds) {
     uint flags = (showCelestial ? PAYLOAD_SHOW_CELESTIAL : 0u)
-            | (cloudExternal ? PAYLOAD_CLOUD_EXTERNAL : 0u);
+            | (cloudExternal ? PAYLOAD_CLOUD_EXTERNAL : 0u)
+            | (skyClouds ? PAYLOAD_SKY_CLOUDS : 0u);
     uint rayCone = packHalf2(float2(rayConeWidth, rayConeSpread));
     Payload tracePayload = makeRadiancePayload(flags, rayCone);
     HitObject hObj = HitObject::TraceRay(topLevelAS, RAY_FLAG_NONE, cullMask,

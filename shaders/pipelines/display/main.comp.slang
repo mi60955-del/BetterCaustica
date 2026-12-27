@@ -64,6 +64,16 @@ float3 sampleLensFlare(int2 outputPixel, uint outputWidth, uint outputHeight) {
     return max(flareImage.SampleLevel(uv, 0.0).rgb, float3(0.0)) * pc.lensStrength;
 }
 
+// The screen-space god rays: the sun's light scattered by the air, gathered by its own pass. Same rule
+// as the flare: 0 strength means the pass was skipped, so the image must not be read at all.
+float3 sampleGodRays(int2 outputPixel, uint outputWidth, uint outputHeight) {
+    if (pc.godRayStrength <= 0.0) {
+        return float3(0.0);
+    }
+    float2 uv = (float2(outputPixel) + 0.5) / float2(outputWidth, outputHeight);
+    return max(godRayImage.SampleLevel(uv, 0.0).rgb, float3(0.0)) * pc.godRayStrength;
+}
+
 static const float3 BT709_LUMA = float3(0.2126, 0.7152, 0.0722);
 
 // ---- Rain on the camera ---------------------------------------------------------------------------
@@ -456,6 +466,9 @@ void main(uint3 dispatchId : SV_DispatchThreadID) {
     // Same place in the chain as the bloom: the flare is light the lens added to the scene, so it has to
     // meet the tonemap together with the image it belongs to.
     exposedAcesCg += sampleLensFlare(pix, w, h);
+    // The air's own scattering, gathered from the frame around the sun. Added before the tone curve with
+    // the other scene-referred light, so both grading paths and the PQ image carry it.
+    exposedAcesCg += sampleGodRays(pix, w, h);
     // Before either display transform, so all three grading paths and the PQ image shift together.
     if (pc.purkinjeEnabled != 0) {
         exposedAcesCg = applyPurkinje(exposedAcesCg);

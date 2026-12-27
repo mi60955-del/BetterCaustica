@@ -122,11 +122,16 @@ public final class CausticaConfig {
                         + " scale; it always sits at 192, where vanilla puts its clouds.\n"
                         + " cloud-shadow lets the deck shadow the sun; cloud-half-res walks the marched\n"
                         + " deck once per 2x2 block and reads it back on the camera ray; edge-fade\n"
-                        + " dissolves the render edge toward the sky. The marched deck is on by default and\n"
+                        + " dissolves the render edge toward the sky. The flat cloud layer is on by default and\n"
                         + " the air fog ships off, so a fresh config starts with clouds over a clear\n"
                         + " atmosphere; every number below is the value a frame uses.");
         FILE.setComment("terrain",
                 " Controls terrain loading. Higher limits can load terrain faster but use more CPU and GPU time.");
+        FILE.setComment("materials",
+                " Material response. specular-reflection scales the F0 (mirror reflectance) of every opaque\n"
+                        + " surface and specular-gloss divides its roughness alpha, so together they control how\n"
+                        + " strong and how tight the sun, block-light and reflected-world highlights read. 1 is\n"
+                        + " the authored material. The parallax and LabPBR controls live here too.");
         FILE.setComment("foliage",
                 " Wind sway for ray-traced foliage inside foliage.sway-radius blocks of the camera: thin\n"
                         + " upright plants (grass, flowers, crops, vines) bend with the wind, and leaf blocks\n"
@@ -181,6 +186,12 @@ public final class CausticaConfig {
                         + joinNumbers(Rt.Hdr.PEAK_NITS_STEPS) + ".");
         FILE.setComment("screenshots",
                 " exr-enabled saves an ACEScg EXR beside the normal F2 PNG while ray tracing is active.");
+        FILE.setComment("motion-blur",
+                " Screen-space shutter blur in scene-linear HDR before tone mapping, never touching HUD\n"
+                        + " or menus. camera-strength and object-strength scale camera motion and object\n"
+                        + " motion separately: 0.5 is a 180-degree cinema shutter (half the frame interval).\n"
+                        + " samples sets gather taps and max-blur caps streak length as a fraction of\n"
+                        + " screen height. All keys apply live.");
         FILE.setComment("still",
                 " samples is how many frames the still-render hotkey sums into one PNG. Moving the\n"
                         + " camera restarts the count. infinite ignores samples and keeps accumulating\n"
@@ -203,6 +214,11 @@ public final class CausticaConfig {
         FILE.setComment("sky",
                 " Vanilla sun and moon discs drawn by the RT sky. Turning them off leaves only the\n"
                         + " physically shaded atmosphere.");
+        FILE.setComment("god-rays",
+                " Screen-space sun shafts: a post-process gather of the frame's bright sky along every\n"
+                        + " pixel's line to the sun. strength is the added light, density how far the line\n"
+                        + " reaches, decay how fast it dims toward the sun, resolution the image divisor\n"
+                        + " and samples the taps per pixel.");
         FILE.setComment("dlss-rr",
                 " NVIDIA DLSS Ray Reconstruction: denoises and upscales the path-traced image.\n"
                         + " quality picks the render-percentage mode, preset forces a driver preset (0 =\n"
@@ -719,8 +735,9 @@ public final class CausticaConfig {
              * looked like before it had a medium.
              *
              * <p>Its light is the sky irradiance above the surface, attenuated by the depth of the
-             * sample, plus one sun probe per segment; so it brightens with depth from the surface and
-             * fades to the body's own extinction deeper down, instead of turning into a flat milk veil.
+             * sample, plus a closed-form sun lobe that traces no shadow ray; so it brightens with depth
+             * from the surface and fades to the body's own extinction deeper down, instead of turning
+             * into a flat milk veil.
              */
             public static final BooleanSetting WATER_FOG =
                     bool("caustica.rt.waterFog", "composite.water-fog", false);
@@ -877,7 +894,7 @@ public final class CausticaConfig {
          * two cell tests instead of a march. It reads the deck's coverage, rain coverage and noise
          * scale; every dial that only bounds the march, the medium or the deck's own height is inert.
          *
-         * <p>The marched deck is the default layer; cloud mode 0 compiles the cloud work out of the raygen
+         * <p>The flat cloud layer is the default; cloud mode 0 compiles the cloud work out of the raygen
          * and the height fog ships off, so turning both off traces the sky as the vanilla renderer left
          * it. The numbers below are the authored values a frame uses.
          */
@@ -899,7 +916,7 @@ public final class CausticaConfig {
              * the sky's plane path instead of the deck's march.
              */
             public static final IntSetting CLOUD_MODE =
-                    clampedInt("caustica.rt.clouds.mode", "volume.cloud-mode", CLOUD_MARCHED,
+                    clampedInt("caustica.rt.clouds.mode", "volume.cloud-mode", CLOUD_FLAT,
                             CLOUD_OFF, CLOUD_FLAT);
             /**
              * The quality preset (0 Off .. 4 Ultra). It is a trigger, not a stored tier: changing it
@@ -961,7 +978,7 @@ public final class CausticaConfig {
             /** Clear-sky coverage of the deck, 0..1 (higher fills more sky). */
             public static final FloatSetting VOL_COVERAGE =
                     clampedFloat("caustica.rt.clouds.volCoverage", "volume.cloud-vol-coverage",
-                            0.4f, 0.05f, 0.98f);
+                            0.35f, 0.05f, 0.98f);
             /** Rain coverage of the deck, 0..1. */
             public static final FloatSetting VOL_RAIN_COVERAGE =
                     clampedFloat("caustica.rt.clouds.volRainCoverage", "volume.cloud-vol-rain-coverage",
@@ -1032,15 +1049,6 @@ public final class CausticaConfig {
             public static final FloatSetting VOL_EMPTY_STEP =
                     clampedFloat("caustica.rt.clouds.volEmptyStep", "volume.cloud-vol-empty-step",
                             2.0f, 1.0f, 8.0f);
-            /**
-             * Step budget of the secondary rays that cross the deck (bounce and sky rays). The
-             * reconstruction averages them, so they carry a fraction of the camera ray's budget; this is
-             * the largest single lever on what the deck costs the indirect pass under overcast, where
-             * most rays end inside it.
-             */
-            public static final IntSetting VOL_BOUNCE_STEPS =
-                    clampedInt("caustica.rt.clouds.volBounceSteps", "volume.cloud-vol-bounce-steps",
-                            4, 4, 48);
 
             /**
              * Master switch of the air fog: the uniform height fog plus, if {@link #FOG_LAYER} is above
@@ -1240,7 +1248,7 @@ public final class CausticaConfig {
              * the base march actually displaced.
              */
             public static final BooleanSetting PARALLAX_SHADOW =
-                    bool("caustica.rt.materials.parallaxShadow", "materials.parallax-shadow", false);
+                    bool("caustica.rt.materials.parallaxShadow", "materials.parallax-shadow", true);
             /** Run height-field parallax on entities as well as on terrain. */
             public static final BooleanSetting ENTITY_PARALLAX =
                     bool("caustica.rt.materials.entityParallax", "materials.entity-parallax", false);
@@ -1263,6 +1271,36 @@ public final class CausticaConfig {
              */
             public static final BooleanSetting POROSITY =
                     bool("caustica.rt.materials.porosity", "materials.porosity", true);
+            /**
+             * Multiplier on every opaque surface's specular reflectance (F0): the strength of the
+             * highlight and reflection the sun, moon, block lights and the traced world leave on
+             * terrain, entities and distant LOD. 1 keeps the F0 a LabPBR pack or the block heuristic
+             * authored, 2 doubles it, and each channel is clamped to a perfect mirror. The diffuse
+             * colour is untouched, but the mirror lobe's share of the total reflection grows with it.
+             * Glass and water keep their own Fresnel interfaces.
+             */
+            public static final FloatSetting SPECULAR_REFLECTION =
+                    clampedFloat("caustica.rt.materials.specularReflection", "materials.specular-reflection",
+                            2.0f, 0.0f, 4.0f);
+            /**
+             * How tightly an opaque surface's specular highlight and reflection focus, as a divisor on
+             * its GGX roughness alpha: 1 keeps the authored roughness, 1.5 makes the lobe 1.5 times
+             * narrower and brighter, 0.25 spreads it almost to a matte finish. Applied alongside
+             * {@link #SPECULAR_REFLECTION} to the same opaque surfaces.
+             */
+            public static final FloatSetting SPECULAR_GLOSS =
+                    clampedFloat("caustica.rt.materials.specularGloss", "materials.specular-gloss",
+                            1.5f, 0.25f, 4.0f);
+            /**
+             * Strength of the single-bounce mirror light path: sunlight or moonlight reflected once
+             * off a near-mirror surface (polished metal or stone, glass, water) onto nearby surfaces.
+             * 0 disables the extra probe rays, 1 is the physically scaled response, and higher values
+             * exaggerate the bounce light. Mirror surfaces themselves use the same specular reflection
+             * and gloss dials as every other opaque material.
+             */
+            public static final FloatSetting MIRROR_BOUNCE =
+                    clampedFloat("caustica.rt.materials.mirrorBounce", "materials.mirror-bounce",
+                            1.0f, 0.0f, 4.0f);
 
             // The push-constant bit each switch occupies, mirroring MATERIAL_TOGGLE_* in world_common.slang.
             // RtMaterialLayoutTest checks these against the shader source, since the shader's copy is the
@@ -1750,7 +1788,7 @@ public final class CausticaConfig {
              * Primary rays never include it in first person either way.
              */
             public static final BooleanSetting SELF_ENABLED =
-                    bool("caustica.rt.traceSelf", "entities.trace-self.enabled", false);
+                    bool("caustica.rt.traceSelf", "entities.trace-self.enabled", true);
             /** Debug-only: render each model submission twice and require bitwise-identical CPU captures. */
             public static final BooleanSetting CAPTURE_PARITY =
                     bool("caustica.rt.entityCaptureParity", "entities.debug.capture-parity", false);
@@ -2318,6 +2356,153 @@ public final class CausticaConfig {
         }
 
         /**
+         * Screen-space god rays: the sun's light scattered by the air, gathered as radial beams from the
+         * frame itself instead of traced through the fog. The pass marches each display texel toward the
+         * sun's projected position and accumulates the sky's over-bright light on the way, so geometry
+         * that hides the sun (a canopy, a window bar, a ridge) carves the beams out of the glow. It is a
+         * post effect at display resolution divided by {@link #RESOLUTION}, added before the tone curve
+         * with the bloom and the lens flare.
+         *
+         * <p>This is not the path tracer's volumetric in-scatter: that term is real light and costs the
+         * volume raygen's registers. This chain exists to draw the same-looking shafts at a post-process
+         * price, and it depends on the sun being up and on or near the frame.
+         */
+        public static final class GodRays {
+            /**
+             * Gates the gather and the display pass's fetch of its result. Off costs nothing and leaves
+             * the image exactly as the lens flare left it.
+             */
+            public static final BooleanSetting ENABLED =
+                    bool("caustica.rt.godRays.enabled", "god-rays.enabled", false);
+
+            /**
+             * Scale on the gathered beams. 1 applies the shader's authored gain, 0 removes the effect
+             * while keeping the switch on (and the pass running).
+             */
+            public static final FloatSetting STRENGTH =
+                    clampedFloat("caustica.rt.godRays.strength", "god-rays.strength", 3.0f, 0.0f, 3.0f);
+
+            /**
+             * How much of the way to the sun the gather reaches, as a fraction of the screen distance
+             * from the pixel to the sun. Below 1 every beam ends short of the source, which shortens
+             * the streaks and keeps the sun's own glare tighter.
+             */
+            public static final FloatSetting DENSITY =
+                    clampedFloat("caustica.rt.godRays.density", "god-rays.density", 1.0f, 0.25f, 1.0f);
+
+            /**
+             * Per-tap decay of the gather. It is what fades a beam toward the sun and what keeps a
+             * distant pixel from receiving the source's own glare: the taps that reach the sun are the
+             * last ones and carry this raised to the sample count. Lower values make shorter, more
+             * local rays; values near 1 reach across the whole frame and add a visible glow.
+             */
+            public static final FloatSetting DECAY =
+                    clampedFloat("caustica.rt.godRays.decay", "god-rays.decay", 0.9f, 0.80f, 1.0f);
+
+            /**
+             * Divisor on the display size for the rays image: it is {@code display / resolution} wide
+             * and tall, so its texel count falls with the square. Every beam is a low-frequency streak,
+             * so 4 (a sixteenth of the pixels) keeps them smooth; 2 doubles the cost in each axis and
+             * sharpens the narrowest gaps, while 8 is the cheap end.
+             */
+            public static final IntSetting RESOLUTION =
+                    clampedInt("caustica.rt.godRays.resolution", "god-rays.resolution", 2, 2, 16);
+
+            /**
+             * Taps taken along each line to the sun. The dominant cost of the chain: every tap reads the
+             * scene and the depth guide. A few dozen are enough because the taps are spread over the
+             * whole line and each texel's phase is jittered, so the chain reads as continuous.
+             */
+            public static final IntSetting SAMPLES =
+                    clampedInt("caustica.rt.godRays.samples", "god-rays.samples", 64, 8, 96);
+
+            private GodRays() {
+            }
+        }
+
+        /**
+         * Lens glare: energy-conserving physical bloom and lens scattering plus bright-pixel and solar
+         * flare artifacts (clean-room optical implementation inspired by Ray's glare techniques).
+         *
+         * <p>Runs as its own chain between the existing lens/god-rays effects and the display mapper,
+         * into its own image, so existing {@code [tonemap]} bloom and {@code [lens]} settings keep their
+         * exact behaviour and both can be compared independently. All values are read per frame and
+         * rebuild nothing except {@link #RESOLUTION}, which resizes the screen-flare gather image.
+         */
+        public static final class Glare {
+            /** Master switch. Off skips every glare dispatch and leaves the display mapper input untouched. */
+            public static final BooleanSetting ENABLED =
+                    bool("caustica.rt.glare.enabled", "glare.enabled", false);
+
+            /** Overall multiplier on all glare effects. 1 is the authored look, 0 leaves the frame unchanged. */
+            public static final FloatSetting STRENGTH =
+                    clampedFloat("caustica.rt.glare.strength", "glare.strength", 1.0f, 0.0f, 3.0f);
+
+            /** Energy-conserving physical bloom mix from the unthresholded pyramid (1 = authored mix). */
+            public static final FloatSetting BLOOM =
+                    clampedFloat("caustica.rt.glare.bloom", "glare.bloom", 1.0f, 0.0f, 2.0f);
+
+            /** Per-octave weight decay of the physical bloom PSF: lower keeps glow tighter, higher spreads wider. */
+            public static final FloatSetting BLOOM_SPREAD =
+                    clampedFloat("caustica.rt.glare.bloomSpread", "glare.bloom-spread", 0.78f, 0.5f, 0.95f);
+
+            /** Spherical-aberration soft glow from narrow pyramid bands. */
+            public static final FloatSetting SOFT_FOCUS =
+                    clampedFloat("caustica.rt.glare.softFocus", "glare.soft-focus", 0.25f, 0.0f, 1.0f);
+
+            /** Distance-weighted wide-band haze over far terrain and sky. */
+            public static final FloatSetting BLOOM_FOG =
+                    clampedFloat("caustica.rt.glare.bloomFog", "glare.bloom-fog", 0.22f, 0.0f, 1.0f);
+
+            /** Lens/barrel scatter veil: widest-band haze plus the sun's wide Lorentzian veil. */
+            public static final FloatSetting VEILING_GLARE =
+                    clampedFloat("caustica.rt.glare.veilingGlare", "glare.veiling-glare", 0.6f, 0.0f, 2.0f);
+
+            /** Energy-conserving point spread of above-white highlights into mip tails. */
+            public static final FloatSetting POINT_SPREAD =
+                    clampedFloat("caustica.rt.glare.pointSpread", "glare.point-spread", 0.7f, 0.0f, 2.0f);
+
+            /** Red-orange film halation around strong lights. */
+            public static final FloatSetting HALATION =
+                    clampedFloat("caustica.rt.glare.halation", "glare.halation", 0.4f, 0.0f, 2.0f);
+
+            /** Diffraction starburst strength for both sun and bright pixels. */
+            public static final FloatSetting STARBURST =
+                    clampedFloat("caustica.rt.glare.starburst", "glare.starburst", 1.0f, 0.0f, 3.0f);
+
+            /** Aperture blade count: even counts give that many rays, odd counts twice as many. */
+            public static final IntSetting BLADES =
+                    clampedInt("caustica.rt.glare.blades", "glare.blades", 7, 3, 12);
+
+            /** Starburst ray length multiplier. */
+            public static final FloatSetting STAR_LENGTH =
+                    clampedFloat("caustica.rt.glare.starLength", "glare.star-length", 1.0f, 0.2f, 2.5f);
+
+            /** Internal-reflection ghost strength from the paraxial lens prescription. */
+            public static final FloatSetting GHOSTS =
+                    clampedFloat("caustica.rt.glare.ghosts", "glare.ghosts", 1.0f, 0.0f, 3.0f);
+
+            /** Coating mode: 0 = multi-coat, 1 = single-coat, 2 = uncoated. */
+            public static final IntSetting COATING =
+                    clampedInt("caustica.rt.glare.coating", "glare.coating", 0, 0, 2);
+
+            /** Horizontal anamorphic blue streak strength from sun and bright pixels. */
+            public static final FloatSetting STREAK =
+                    clampedFloat("caustica.rt.glare.streak", "glare.streak", 0.6f, 0.0f, 2.0f);
+
+            /** Multiplier on the bright-pixel screen flare gather (sun analytic terms unaffected). */
+            public static final FloatSetting SCREEN_FLARE =
+                    clampedFloat("caustica.rt.glare.screenFlare", "glare.screen-flare", 1.0f, 0.0f, 2.0f);
+
+            /** Divisor on display size for the bright-pixel screen gather image (2, 4 or 8). */
+            public static final IntSetting RESOLUTION =
+                    clampedInt("caustica.rt.glare.resolution", "glare.resolution", 4, 2, 8);
+
+            private Glare() {
+            }
+        }
+
+        /**
          * Depth of field: the camera's pinhole becomes a thin lens, so surfaces off the focal plane
          * blur by their circle of confusion. Two implementations share the focus, aperture and rack
          * settings and are picked by {@link #MODE}:
@@ -2419,7 +2604,7 @@ public final class CausticaConfig {
              * gliding in from nothing.
              */
             public static final FloatSetting RACK_SECONDS =
-                    clampedFloat("caustica.rt.dof.rackSeconds", "dof.rack-time", 0.2f, 0.02f, 1.0f);
+                    clampedFloat("caustica.rt.dof.rackSeconds", "dof.rack-time", 0.4f, 0.02f, 1.0f);
 
             /**
              * The lens's radius in blocks. One number sets how wide the lens opens: a surface at range
@@ -2557,6 +2742,53 @@ public final class CausticaConfig {
                     clampedFloat("caustica.rt.sharpen.amount", "sharpen.amount", 0.6f, 0.0f, 2.0f);
 
             private Sharpen() {
+            }
+        }
+
+        /**
+         * Screen-space shutter blur applied to the scene-linear display source before tone mapping.
+         * Runs on the world only, after the denoiser and before the display mapper, so UI and menus
+         * are never blurred and SDR and PQ HDR share one gather.
+         *
+         * <p>Every setting is read per frame and rebuilds nothing. Off skips the whole chain and feeds
+         * the display mapper its ordinary source directly, so a disabled frame pays no pass at all.
+         */
+        public static final class MotionBlur {
+            /** Master switch. Off by default; toggling it never rebuilds resources. */
+            public static final BooleanSetting ENABLED =
+                    bool("caustica.rt.motionBlur.enabled", "motion-blur.enabled", false);
+
+            /**
+             * Scale on camera-induced motion (turning and translation). 0.5 integrates over half the
+             * previous frame interval (a 180-degree cinema shutter), 1.0 over the full interval. 0
+             * leaves camera motion unblurred while object motion can still blur.
+             */
+            public static final FloatSetting CAMERA_STRENGTH =
+                    clampedFloat("caustica.rt.motionBlur.cameraStrength", "motion-blur.camera-strength",
+                            0.5f, 0.0f, 2.0f);
+
+            /**
+             * Scale on surfaces' motion relative to the camera (entities, items, particles, swaying
+             * foliage). Same shutter scale as {@link #CAMERA_STRENGTH}; setting camera strength to 0
+             * and this above 0 gives object-only motion blur.
+             */
+            public static final FloatSetting OBJECT_STRENGTH =
+                    clampedFloat("caustica.rt.motionBlur.objectStrength", "motion-blur.object-strength",
+                            0.5f, 0.0f, 2.0f);
+
+            /** Taps gathered along each pixel's shutter line. Cost scales linearly in the gather. */
+            public static final IntSetting SAMPLES =
+                    clampedInt("caustica.rt.motionBlur.samples", "motion-blur.samples", 24, 8, 64);
+
+            /**
+             * Longest allowed blur streak as a fraction of the display height (0.08 = 8% of screen
+             * height), so a whip-pan blurs strongly without smearing whole objects off screen.
+             */
+            public static final FloatSetting MAX_BLUR =
+                    clampedFloat("caustica.rt.motionBlur.maxBlur", "motion-blur.max-blur",
+                            0.08f, 0.01f, 0.30f);
+
+            private MotionBlur() {
             }
         }
 

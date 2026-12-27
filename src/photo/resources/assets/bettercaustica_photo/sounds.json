@@ -1,0 +1,11 @@
+{
+  "shutter": {
+    "sounds": [
+      {
+        "name": "bettercaustica_photo:shutter",
+        "volume": 1.0,
+        "pitch": 1.0
+      }
+    ]
+  }
+}

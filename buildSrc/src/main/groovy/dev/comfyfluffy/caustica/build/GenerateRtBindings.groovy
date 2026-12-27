@@ -51,7 +51,7 @@ abstract class GenerateRtBindings extends DefaultTask {
             [prefix: "DISPLAY", source: "pipelines/display/main.comp.slang", resources: [
                     OUTPUT: "outputImage", RT_IMAGE: "rtImage", EXPOSURE: "exposureImage", HDR_OUTPUT: "hdrImage",
                     SDR_TONE_LUT: "toneLut", HDR_TONE_LUT: "hdrToneLut", LOOK_LUT: "lookLut", BLOOM: "bloomImage",
-                    EXPOSURE_STATE: "exposureState", FLARE: "flareImage"]],
+                    EXPOSURE_STATE: "exposureState", FLARE: "flareImage", GOD_RAYS: "godRayImage"]],
             [prefix: "SHARPEN", source: "pipelines/sharpen/main.comp.slang", resources: [
                     OUTPUT: "outputImage", HDR_OUTPUT: "hdrOutputImage",
                     SOURCE: "sourceImage", HDR_SOURCE: "hdrSourceImage"]],
@@ -83,6 +83,24 @@ abstract class GenerateRtBindings extends DefaultTask {
                     OUTPUT: "hotImage", SOURCE: "rtImage", EXPOSURE: "exposureImage"]],
             [prefix: "LENS_FLARE", source: "pipelines/lens/main.comp.slang", resources: [
                     OUTPUT: "flareImage", HOT: "hotImage", GLOW: "glowImage"]],
+            [prefix: "GOD_RAYS", source: "pipelines/god_rays/main.comp.slang", resources: [
+                    OUTPUT: "godRayImage", SOURCE: "sceneImage", DEPTH: "depthImage", EXPOSURE: "exposureImage"]],
+            [prefix: "MOTION_BLUR_VELOCITY", source: "pipelines/motion_blur/velocity.comp.slang", resources: [
+                    OUTPUT: "velocityOut", MOTION: "motionGuide", DEPTH: "depthGuide"]],
+            [prefix: "MOTION_BLUR_TILE", source: "pipelines/motion_blur/tile_max.comp.slang", resources: [
+                    OUTPUT: "tileVelocityOut", VELOCITY: "velocityIn"]],
+            [prefix: "MOTION_BLUR_GATHER", source: "pipelines/motion_blur/gather.comp.slang", resources: [
+                    OUTPUT: "outputImage", SOURCE: "sourceImage", VELOCITY: "velocityImage",
+                    TILE_VELOCITY: "tileVelocity", DEPTH: "depthGuide"]],
+            [prefix: "GLARE_DOWNSAMPLE", source: "pipelines/glare/downsample.comp.slang", resources: [
+                    OUTPUT: "dstImage", SOURCE: "srcImage", EXPOSURE: "exposureImage"]],
+            [prefix: "GLARE_SCREEN", source: "pipelines/glare/screen_flare.comp.slang", resources: [
+                    OUTPUT: "outImage", BAND0: "band0Image", BAND1: "band1Image", BAND2: "band2Image",
+                    BAND3: "band3Image", BAND4: "band4Image", BAND5: "band5Image"]],
+            [prefix: "GLARE_COMPOSITE", source: "pipelines/glare/composite.comp.slang", resources: [
+                    SCENE: "sceneImage", OUTPUT: "outImage", EXPOSURE: "exposureImage", DEPTH: "depthImage",
+                    BAND0: "band0Image", BAND1: "band1Image", BAND2: "band2Image", BAND3: "band3Image",
+                    BAND4: "band4Image", BAND5: "band5Image", BAND6: "band6Image", SCREEN: "screenImage"]],
             [prefix: "SKY_LUT", source: "pipelines/sky_lut/view.comp.slang", resources: [
                     TRANSMITTANCE_IMAGE: "transmittanceImage", MULTISCATTER_IMAGE: "multiScatterImage",
                     SKY_VIEW_IMAGE: "skyViewImage", SKY_IRRADIANCE_IMAGE: "skyIrradianceImage",

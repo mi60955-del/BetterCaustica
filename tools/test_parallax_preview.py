@@ -69,8 +69,12 @@ class ShaderConstantTest(unittest.TestCase):
             "PARALLAX_SMOOTH_WALL": pp.SHADER_SMOOTH_WALL,
             "PARALLAX_SHADOW_STEPS": pp.SHADER_SHADOW_STEPS,
             "PARALLAX_SHADOW_MIN_ELEVATION": pp.SHADER_SHADOW_MIN_ELEVATION,
-            "PARALLAX_SHADOW_SOFTNESS": pp.SHADER_SHADOW_SOFTNESS,
-            "PARALLAX_SHADOW_BIAS": pp.SHADER_SHADOW_BIAS,
+            "PARALLAX_SHADOW_FULL_ELEVATION": pp.SHADER_SHADOW_FULL_ELEVATION,
+            "PARALLAX_SHADOW_REACH_SCALE": pp.SHADER_SHADOW_REACH_SCALE,
+            "PARALLAX_SHADOW_SMOOTH_SOFTNESS": pp.SHADER_SHADOW_SMOOTH_SOFTNESS,
+            "PARALLAX_SHADOW_SMOOTH_BIAS": pp.SHADER_SHADOW_SMOOTH_BIAS,
+            "PARALLAX_SHADOW_SHARP_SOFTNESS": pp.SHADER_SHADOW_SHARP_SOFTNESS,
+            "PARALLAX_SHADOW_SHARP_BIAS": pp.SHADER_SHADOW_SHARP_BIAS,
             "NORMAL_AO_STRENGTH": pp.NORMAL_AO_STRENGTH,
         }
         for name, ours in mirrored.items():
@@ -85,8 +89,12 @@ class ShaderConstantTest(unittest.TestCase):
         smooth = pp.resolve_style(pp.STYLE_SMOOTH)
         self.assertEqual(sharp["mip_bias"], 0.0)
         self.assertEqual(sharp["wall_scale"], 1.0)
+        self.assertEqual(sharp["shadow_softness"], pp.SHADER_SHADOW_SHARP_SOFTNESS)
+        self.assertEqual(sharp["shadow_bias"], pp.SHADER_SHADOW_SHARP_BIAS)
         self.assertEqual(smooth["mip_bias"], pp.SHADER_SMOOTH_MIP_BIAS)
         self.assertEqual(smooth["wall_scale"], pp.SHADER_SMOOTH_WALL)
+        self.assertEqual(smooth["shadow_softness"], pp.SHADER_SHADOW_SMOOTH_SOFTNESS)
+        self.assertEqual(smooth["shadow_bias"], pp.SHADER_SHADOW_SMOOTH_BIAS)
 
 
 class ConfigDefaultTest(unittest.TestCase):
@@ -97,12 +105,13 @@ class ConfigDefaultTest(unittest.TestCase):
 
     def test_parallax_depth_default(self):
         default, lo, hi = config_float(self.source, "composite.parallax-depth")
-        self.assertEqual(pp.DEFAULT_DEPTH_SCALE, default)
+        self.assertEqual(pp.CONFIG_DEFAULT_DEPTH_SCALE, default)
         self.assertGreaterEqual(pp.DEFAULT_DEPTH_SCALE, lo)
         self.assertLessEqual(pp.DEFAULT_DEPTH_SCALE, hi)
 
     def test_parallax_layers_default(self):
         default, lo, hi = config_int(self.source, "materials.parallax-layers")
+        self.assertEqual(pp.CONFIG_DEFAULT_LAYERS_CAP, default)
         self.assertEqual(pp.DEFAULT_LAYERS_CAP, default)
         self.assertGreaterEqual(pp.DEFAULT_LAYERS_CAP, lo)
         self.assertLessEqual(pp.DEFAULT_LAYERS_CAP, hi)
@@ -112,8 +121,35 @@ class ConfigDefaultTest(unittest.TestCase):
     def test_style_and_shadow_defaults(self):
         self.assertIn('clampedInt("caustica.rt.materials.parallaxStyle", "materials.parallax-style",\n'
                       "                            Materials.PARALLAX_STYLE_SHARP", self.source)
-        self.assertIn('bool("caustica.rt.materials.parallaxShadow", "materials.parallax-shadow", true)',
+        self.assertIn('bool("caustica.rt.materials.parallaxShadow", "materials.parallax-shadow", false)',
                       self.source)
+        self.assertFalse(pp.CONFIG_DEFAULT_SHADOW)
+        self.assertTrue(pp.DEFAULT_SHADOW)  # preview inspects the shadow switched on
+
+    def test_relief_shadow_travels_on_flags_not_albedo(self):
+        """Directional relief visibility must modulate the celestial NEE transmittance on raygen, never
+        albedo — otherwise block lights, sky irradiance and RR's albedo guide inherit the sun's shadow."""
+        hit_src = HIT_SHADER.read_text(encoding="utf-8")
+        nee_src = (ROOT / "shaders" / "pipelines" / "world" / "indirect.rgen.slang").read_text(
+            encoding="utf-8")
+        common_src = (ROOT / "shaders" / "pipelines" / "world" / "world_common.slang").read_text(
+            encoding="utf-8")
+        for line in hit_src.splitlines():
+            if "packAlbedo(" in line or "opticalColor709 * glassSurface.ao" in line \
+                    or "albedo709 * surface.ao" in line:
+                self.assertNotIn("shadow", line.lower(), line)
+        self.assertIn("vis *= payloadReliefShadow();", nee_src)
+        # The payload never grew and flags bit 14 does not collide with any other payload flag.
+        self.assertIn("PAYLOAD_RELIEF_SHADOW = 16384u", common_src)
+        for other in ("PAYLOAD_CLOUD_EXTERNAL = 8192u", "PAYLOAD_LOD = 4096u",
+                      "PAYLOAD_GLINT_OVERLAY = 2048u", "PAYLOAD_DIELECTRIC_THIN = 1024u"):
+            self.assertIn(other, common_src)
+        # packReliefShadow must be called after payloadSetPacked (which resets flags) in every branch.
+        self.assertEqual(hit_src.count("packReliefShadow("), 3)
+        for block in hit_src.split("payloadSetPacked(")[1:]:
+            if "packReliefShadow(" in block:
+                self.assertLess(block.index("packReliefShadow("),
+                                block.find("return;") if "return;" in block else len(block))
 
     def test_depth_rides_the_push_constants(self):
         push = COMPOSITE.read_text(encoding="utf-8")
@@ -195,10 +231,80 @@ class MarchBehaviourTest(unittest.TestCase):
     def test_shadow_needs_a_lit_elevation(self):
         uv0, vts, valid, lod = pp.camera_rays("tilt30", 96)
         mips = pp.make_mips(pp.MATERIALS["groove"]()["alpha"])
-        below = pp.march(mips, uv0, vts, lod, light_ts=pp.sun_tangent(3.0, 0.0))
+        below = pp.march(mips, uv0, vts, lod, light_ts=pp.sun_tangent(1.0, 0.0))
         self.assertEqual(float(below["shadow"].min()), 1.0)
         lit = pp.march(mips, uv0, vts, lod, light_ts=pp.sun_tangent(40.0, 0.0))
         self.assertLess(float(lit["shadow"][valid].min()), 1.0)
+
+    def test_shadow_reach_scale_lengthens_contact_shadow(self):
+        """Half-plane ledge (left half field 0 flush, right half field 0.5) lit from the left at
+        face-on view: a short lateral shadow span climbs out before reaching the left flush wall,
+        while a wider span reaches the wall before climbing out and darkens more of the ledge."""
+        alpha = np.ones((16, 16), np.float32)
+        alpha[:, 8:] = 0.5
+        mips = pp.make_mips(alpha)
+        h, w = 128, 128
+        u, v = np.meshgrid((np.arange(w) + 0.5) / w, (np.arange(h) + 0.5) / h)
+        uv0 = np.stack([u, v], axis=-1)
+        vts = np.broadcast_to(np.array([0.0, 0.0, 1.0], np.float32), (h, w, 3))
+        light = pp.sun_tangent(35.0, 180.0)
+        s_short = pp.march(mips, uv0, vts, 0.0, depth_scale=0.25, light_ts=light,
+                           shadow_reach_scale=0.2)["shadow"]
+        s_wide = pp.march(mips, uv0, vts, 0.0, depth_scale=0.25, light_ts=light,
+                          shadow_reach_scale=2.0)["shadow"]
+        self.assertLess(float(s_wide.mean()), float(s_short.mean()) - 0.02)
+
+    def test_shadow_rotates_with_light_azimuth(self):
+        """Half-plane step: left half flush (field 0), right half a ledge at field 0.5. Light from the
+        flush side (az=180°, -u) puts contact shadow on the lower ledge; light from the open low side
+        (az=0°, +u) reaches it unblocked. Same law on the transposed axis at az=90°/270°."""
+        alpha = np.ones((16, 16), np.float32)
+        alpha[:, 8:] = 0.5  # right half ledge at depth field = 0.5
+        mips = pp.make_mips(alpha)
+        h, w = 256, 256
+        u, v = np.meshgrid((np.arange(w) + 0.5) / w, (np.arange(h) + 0.5) / h)
+        uv0 = np.stack([u, v], axis=-1)
+        vts = np.broadcast_to(np.array([0.0, 0.0, 1.0], np.float32), (h, w, 3))
+
+        s_high_side = pp.march(mips, uv0, vts, 0.0, depth_scale=0.25,
+                               light_ts=pp.sun_tangent(25.0, 180.0))["shadow"]
+        s_low_side = pp.march(mips, uv0, vts, 0.0, depth_scale=0.25,
+                              light_ts=pp.sun_tangent(25.0, 0.0))["shadow"]
+        ledge = u > 0.55  # skip the step's own transition columns
+        self.assertLess(float(s_high_side[ledge].min()), 0.05)
+        self.assertGreater(float(np.mean(s_high_side[ledge] < 0.5)), 0.2)
+        # Tiling wraps: a=0 lights from +u, so the NEXT tile's flush half (u in [1.0, 1.5]) casts onto
+        # the ledge strip just left of u=1.0, leaving the middle of the ledge (u in 0.6..0.72) unshaded.
+        mid = (u > 0.60) & (u < 0.72)
+        self.assertGreater(float(s_low_side[mid].min()), 0.99)
+        shaded_u_low_light = float(np.mod(u[s_low_side < 0.5] - 0.5, 1.0).mean()) + 0.5
+        shaded_u = float(u[s_high_side < 0.5].mean())
+        self.assertLess(shaded_u, 0.68)          # lit from left: shadow hugs u = 0.5 seam
+        self.assertGreater(shaded_u_low_light, 0.82)  # lit from right: shadow hugs u = 1.0 seam
+
+        # Transpose the ledge and light along +-v: pass uv = (u, v) in the transposed field's frame.
+        mips_t = pp.make_mips(alpha.T.copy())
+        st_high = pp.march(mips_t, uv0, vts, 0.0, depth_scale=0.25,
+                           light_ts=pp.sun_tangent(25.0, 270.0))["shadow"]
+        st_low = pp.march(mips_t, uv0, vts, 0.0, depth_scale=0.25,
+                          light_ts=pp.sun_tangent(25.0, 90.0))["shadow"]
+        ledge_t = v > 0.55
+        self.assertGreater(float(np.mean(st_high[ledge_t] < 0.5)), 0.2)
+        mid_t = (v > 0.60) & (v < 0.72)
+        self.assertGreater(float(st_low[mid_t].min()), 0.99)
+
+    def test_per_pixel_point_light_directions_accepted(self):
+        uv0, vts, valid, lod = pp.camera_rays("tilt45", 64)
+        mips = pp.make_mips(pp.MATERIALS["pit"]()["alpha"])
+        # Two halves of the face lit from opposite tangent directions: shadow means differ in the
+        # expected opposite sense from a single directional light.
+        lts = np.zeros((64, 64, 3), np.float32)
+        lts[:, :, 0] = np.where(np.arange(64)[None, :] < 32, 1.0, -1.0)
+        lts[:, :, 2] = 1.0
+        lts /= np.linalg.norm(lts, axis=-1, keepdims=True)
+        r = pp.march(mips, uv0, vts, lod, depth_scale=0.25, light_ts=lts)
+        self.assertTrue(np.all(np.isfinite(r["shadow"])))
+        self.assertGreaterEqual(float(r["shadow"].min()), 0.0)
 
     def test_case_metrics_shape(self):
         c = pp.run_case("stair4", "tilt30", res_px=128)

@@ -112,14 +112,21 @@ void main(inout Payload payload, in float2 attributes) {
         roughness = max(0.02, roughness * (1.0 - 0.8 * wet));
         albedo *= 1.0 - wet * 0.25;
     }
+    // Water's ((1.33-1)/(1.33+1))^2 Fresnel; glass and stone sit at the usual 4% dielectric. Opaque
+    // LOD faces follow the same specular controls as near materials; the dielectric interfaces keep
+    // their authored reflectance because their reflection is a Fresnel branch, not a GGX F0.
+    float3 f0 = water ? float3(0.02, 0.02, 0.02) : float3(0.04, 0.04, 0.04);
+    if (!water && !glass) {
+        f0 = min(f0 * pc.specularReflection, float3(1.0));
+        roughness = clamp(roughness / max(pc.specularGloss, 0.01), 0.0, 1.0);
+    }
 
     payload.hitT = RayTCurrent();
     payload.motionPrev = half3(0.0h, 0.0h, 0.0h); // world-static geometry: camera-only motion
     packAlbedo(payload, albedo);
     packNormal(payload, n);
     uint material = water ? MATERIAL_WATER : glass ? MATERIAL_DIELECTRIC : MATERIAL_OPAQUE;
-    // Water's ((1.33-1)/(1.33+1))^2 Fresnel; glass and stone sit at the usual 4% dielectric.
-    payload.f0 = water ? half3(0.02h, 0.02h, 0.02h) : half3(0.04h, 0.04h, 0.04h);
+    payload.f0 = half3(f0);
     payloadSetPacked(payload, material, roughness, metalness, emission, 0.0,
             water ? waterIor : glass ? 1.5 : 1.0,
             water ? waterTransmission : glass ? 1.0 : 0.0,

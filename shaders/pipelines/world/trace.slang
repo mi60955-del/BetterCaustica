@@ -79,13 +79,16 @@ public Payload makeRadiancePayload(uint flags, uint rayCone) {
 // whose result only feeds the guide buffers (see PAYLOAD_GUIDE_STABLE): alpha coverage must then resolve
 // deterministically, or the guide flips per frame and DLSS-RR has nothing to demodulate against.
 // `cloudExternal` marks the camera segment of a half-resolution-deck frame, whose miss reads the deck
-// image cloud_half.rgen wrote rather than marching it.
+// image cloud_half.rgen wrote rather than marching it. `skyClouds` marks the camera segment whose sky
+// miss may synthesize the visible cloud layer; non-primary rays carry no visible layer so they never
+// pay for a cloud march.
 public void traceRadiance(uint cullMask, float3 ro, float tmin, float3 rd, float tmax,
                     bool showCelestial, float rayConeWidth, float rayConeSpread,
-                    bool guideStable, bool cloudExternal) {
+                    bool guideStable, bool cloudExternal, bool skyClouds) {
     payload = makeRadiancePayload((showCelestial ? PAYLOAD_SHOW_CELESTIAL : 0u)
                     | (guideStable ? PAYLOAD_GUIDE_STABLE : 0u)
-                    | (cloudExternal ? PAYLOAD_CLOUD_EXTERNAL : 0u),
+                    | (cloudExternal ? PAYLOAD_CLOUD_EXTERNAL : 0u)
+                    | (skyClouds ? PAYLOAD_SKY_CLOUDS : 0u),
             packHalf2(float2(rayConeWidth, rayConeSpread)));
     TraceRay(topLevelAS, RAY_FLAG_NONE, cullMask,
             SBT_RADIANCE, SBT_STRIDE_BUCKET, MISS_RADIANCE,
@@ -141,6 +144,18 @@ public VisibilityResult visibility(float3 origin, float3 dir, float tmax) {
             ? unpackAlbedo(shadowPayload) : float3(0.0, 0.0, 0.0);
     result.waterHitT = shadowPayload.hitT;
     return result;
+}
+
+// Single closest-hit probe for secondary light connections. It writes to a local payload so the active
+// path's payload stays intact, and uses the guide miss record because only a hit's material and normal
+// are consumed, never sky radiance. Coverage resolves deterministically so a stochastic entity sheet
+// cannot make a mirror probe toggle between the mirror and the geometry behind it.
+public Payload traceClosestProbe(uint cullMask, float3 ro, float tmin, float3 rd, float tmax,
+                uint rayCone) {
+    Payload probe = makeRadiancePayload(PAYLOAD_GUIDE_STABLE, rayCone);
+    TraceRay(topLevelAS, RAY_FLAG_NONE, cullMask, SBT_RADIANCE, SBT_STRIDE_BUCKET,
+            MISS_GUIDE, makeRay(ro, tmin, rd, tmax), probe);
+    return probe;
 }
 
 // `valid` is false when the point projects behind the previous camera, where the perspective divide

@@ -15,3 +15,6 @@ import display_common;
 // Lens flare image (starburst + halos + lens dirt), an eighth of this pass's size. Bilinear upsampling is
 // intended: every artifact in it is low frequency except the spikes, which are several source texels wide.
 [[vk::binding(9, 0)]] public Sampler2D flareImage;
+// Screen-space god rays image, this pass's size divided by the god rays resolution setting. Written by
+// its own chain and valid only on frames where that chain ran; pc.godRayStrength gates the fetch.
+[[vk::binding(10, 0)]] public Sampler2D godRayImage;

@@ -10,6 +10,7 @@
 import world_common;
 import math;
 import bindings;
+import sky;
 
 void payloadSetPacked(inout Payload payload, uint material, float roughness, float metalness,
         float emission, float sss, float ior, float transmission, uint emissionSource) {
@@ -192,7 +193,7 @@ float3 perturbNormal(float3 n, float3 T, float3 B, float3 vdir, float4 ntex, out
 // texel centre, so relief reads as solid chunks with hard edges instead of a smeared gradient, and the
 // answer is geometric: a pixel shows exactly the column the ray reaches, never a rounded neighbour.
 //
-// The style decides what a crossing turns into (see parallaxStyleOf). The two differ in two numbers:
+// The style decides what a crossing turns into and how sharply it self-shadows (see parallaxStyleOf):
 //
 //   Sharp  is for authored hard edges — plank grooves, brick bevels, cut stone. A crossed boundary turns
 //          into a wall at full strength, from the height step across it. The relief reads as cut
@@ -230,21 +231,26 @@ static const float PARALLAX_WALL_GRADIENT = 0.15;
 // Extra mip levels the smooth style reads, and how much of a wall it still claims.
 static const float PARALLAX_SMOOTH_MIP_BIAS = 0.75;
 static const float PARALLAX_SMOOTH_WALL = 0.35;
-// Self-shadow walk: steps from the shaded texel up to the surface plane, the sine of the light's
-// elevation below which nothing is worth shadowing, the depth difference that saturates an occlusion, and
-// the bias that keeps a texel from shading itself. Sixteen steps keep the stride under one texel across
-// the walk's full span.
+// Self-shadow walk: steps up to the surface plane from the struck point. Lateral travel per unit of
+// field depth is the march's own reach, so a relief casts the shadow its parallax geometry implies and
+// the two scale together with parallaxDepth. Sixteen steps keep the vertical stride small enough for
+// the sharp softness band to resolve without stepping over a step.
 static const int PARALLAX_SHADOW_STEPS = 16;
-static const float PARALLAX_SHADOW_MIN_ELEVATION = 0.10;
-static const float PARALLAX_SHADOW_SOFTNESS = 0.15;
-static const float PARALLAX_SHADOW_BIAS = 0.02;
-// How far the walk lets one unit of stored depth reach laterally, in sprite widths, at a 45° light. The
-// physical quarter-block conversion the march uses leaves the walk sub-texel on the fields packs
-// author — sandstone's deepest texel sits at 17% of the range, a 0.7-texel walk at 45° that ends before
-// it can cross onto a shallower column — so the contact shadow read nothing. One sprite width per depth
-// unit is a 4x exaggeration at LabPBR's 16-px scale: one texel of depth casts one texel of shadow at a
-// 45° light, and the ratio holds at other sprite sizes.
-static const float PARALLAX_SHADOW_STRETCH = 1.0;
+// Tangent-space light Z (= sin of the light's elevation above the geometric face) gates and fades the
+// walk. The traced NEE already scales by ndl at the terminator, so only a short fade right above the
+// horizon is needed and low-angle raking light keeps its full-length contact shadow.
+static const float PARALLAX_SHADOW_MIN_ELEVATION = 0.02;
+static const float PARALLAX_SHADOW_FULL_ELEVATION = 0.08;
+// Multiplier on `reach` for the shadow walk's lateral span alone. 1.0 casts exactly the shadow the
+// parallax geometry implies; higher values lengthen contact shadows on packs with shallow fields.
+static const float PARALLAX_SHADOW_REACH_SCALE = 1.0;
+// Occlusion saturation width and self-bias. Both styles read the filtered height continuously so
+// texel-to-texel grain along a bevel does not toggle between full black and full white; sharp's
+// narrow band keeps the transition well under one texel wide while smooth softens it.
+static const float PARALLAX_SHADOW_SMOOTH_SOFTNESS = 0.15;
+static const float PARALLAX_SHADOW_SMOOTH_BIAS = 0.02;
+static const float PARALLAX_SHADOW_SHARP_SOFTNESS = 0.05;
+static const float PARALLAX_SHADOW_SHARP_BIAS = 0.01;
 
 struct ParallaxSample {
     // Sprite-local UV to shade at.
@@ -253,7 +259,7 @@ struct ParallaxSample {
     float2 wallDir;
     // How much of a wall that band is; 0 when nothing was exposed.
     float wallAmount;
-    // Fraction of the directional light that reaches the displaced texel through its own relief.
+    // Fraction of the directional celestial light that reaches the landed texel through its relief.
     float shadow;
 };
 
@@ -266,13 +272,16 @@ ParallaxSample untouchedParallax(float2 uv) {
     return sample;
 }
 
-// The style's two dials, resolved once per sample so the body below stays one algorithm rather than two.
-// The offset itself is continuous in both styles: quantising it to the texel grid draws closed one-texel
-// jump contours over any field whose crossing depth varies smoothly — on a steep multi-level pack
-// texture those bands read as several copies of the texture stacked at whole-texel depths.
+// The style's dials, resolved once per sample so the body below stays one algorithm rather than two.
+// mipBias and wallScale shape the view march; shadowSoftness and shadowBias shape the self-shadow. The
+// march offset itself is continuous in both styles: quantising it to the texel grid draws closed
+// one-texel jump contours over any field whose crossing depth varies smoothly — on a steep multi-level
+// pack texture those bands read as several copies of the texture stacked at whole-texel depths.
 struct ParallaxStyle {
     float mipBias;
     float wallScale;
+    float shadowSoftness;
+    float shadowBias;
 };
 
 ParallaxStyle parallaxStyleOf(int style) {
@@ -280,6 +289,8 @@ ParallaxStyle parallaxStyleOf(int style) {
     bool sharp = style == PARALLAX_STYLE_SHARP;
     resolved.mipBias = sharp ? 0.0 : PARALLAX_SMOOTH_MIP_BIAS;
     resolved.wallScale = sharp ? 1.0 : PARALLAX_SMOOTH_WALL;
+    resolved.shadowSoftness = sharp ? PARALLAX_SHADOW_SHARP_SOFTNESS : PARALLAX_SHADOW_SMOOTH_SOFTNESS;
+    resolved.shadowBias = sharp ? PARALLAX_SHADOW_SHARP_BIAS : PARALLAX_SHADOW_SMOOTH_BIAS;
     return resolved;
 }
 
@@ -299,46 +310,41 @@ float2 spriteTexelGrid(uint page, float2 pageUvScale, float lod) {
     return max(floor(pageUvScale * pageTexels / exp2(floor(lod)) + 0.5), float2(1.0, 1.0));
 }
 
-// Directional self-shadow through the same height field. From the shaded texel the ray is walked back
-// up toward the light; any stretch of field it passes over that sits above it blocks what reaches the
-// texel. The walk stops at the surface plane, so only relief the face itself carries can contribute, and
-// the effect reads as contact shading inside the relief rather than as a shadow thrown across the face.
-//
-// The lateral conversion is the walk's own, not the march's reach: stored depth is read at face value
-// against the sprite (PARALLAX_SHADOW_STRETCH), because the physical quarter block puts the whole walk
-// inside one texel for the fields packs actually author. The light is whichever body is up, sun first,
-// both from the lanes the sky bakes from, so a shadow can never point somewhere the sky is not lit from.
-// This is the one place a hit dereferences WorldPush; it sits behind the material switch and the
-// height-field test, so a surface without relief never pays.
-float parallaxShadow(uint page, float2 pageUvMin, float2 pageUvScale, float2 uv, float hitDepth, float lod,
-        float3 n, float3 T, float3 B) {
-    if ((pc.materialToggles & MATERIAL_TOGGLE_PARALLAX_SHADOW) == 0u || hitDepth <= 1.0e-4) {
+// Directional self-shadow through the height field. From the struck point (startUv at depth startDepth)
+// a ray is walked toward the light in tangent space until it reaches the flat surface plane at depth 0:
+// any column whose ceiling sits above the ray blocks it. Lateral travel per unit of climbed depth is
+// (lightTS.xy / lightTS.z) * reach — the inverse of the view march's own projection — so the shadow lies
+// along the same geometry the parallax offset moved, at any light azimuth or elevation.
+float parallaxShadow(uint page, float2 pageUvMin, float2 pageUvScale, float2 startUv, float startDepth,
+        float lod, float reach, ParallaxStyle style, float3 lightTS) {
+    if (startDepth <= 1.0e-4 || lightTS.z <= PARALLAX_SHADOW_MIN_ELEVATION) {
         return 1.0;
     }
-    ConstPtr<WorldPush> push = ConstPtr<WorldPush>(pc.worldPushAddr);
-    float noonTilt = push[0].skyLook1.x;
-    float3 sunDir = celestialDirection(push[0].celestial.x, noonTilt);
-    float3 lightDir = sunDir.y > 0.0
-            ? sunDir : celestialDirection(push[0].celestial.y, noonTilt);
-    float3 lightTS = float3(dot(lightDir, T), dot(lightDir, B), dot(lightDir, n));
-    // At or below this elevation the face is already at its terminator and the traced sun shadow owns that
-    // transition; a second one drawn here would put a contour along every face that happens to sit there.
-    if (lightTS.z <= PARALLAX_SHADOW_MIN_ELEVATION) {
-        return 1.0;
-    }
-    float2 lateral = (lightTS.xy / lightTS.z) * PARALLAX_SHADOW_STRETCH;
-    float stepDepth = hitDepth / float(PARALLAX_SHADOW_STEPS);
+    float2 lateral = (lightTS.xy / lightTS.z) * reach;
     float shadow = 1.0;
     [loop]
     for (int i = 1; i <= PARALLAX_SHADOW_STEPS; i++) {
-        float climbed = stepDepth * float(i);
-        float2 sampleUv = pageUvMin + wrapSpriteUv(uv + lateral * climbed) * pageUvScale;
-        float field = 1.0 - samplePageNormalAo(page, sampleUv, lod).a;
-        float blocked = (hitDepth - climbed - field - PARALLAX_SHADOW_BIAS) / PARALLAX_SHADOW_SOFTNESS;
+        float climbed = startDepth * (float(i) / float(PARALLAX_SHADOW_STEPS));
+        float2 sampleUv = wrapSpriteUv(startUv + lateral * climbed);
+        float field = 1.0 - samplePageNormalAo(page, pageUvMin + sampleUv * pageUvScale, lod).a;
+        float blocked = (startDepth - climbed - field - style.shadowBias) / style.shadowSoftness;
         shadow = min(shadow, 1.0 - saturate(blocked));
     }
     return lerp(1.0, shadow,
-            smoothstep(PARALLAX_SHADOW_MIN_ELEVATION, PARALLAX_SHADOW_MIN_ELEVATION * 2.0, lightTS.z));
+            smoothstep(PARALLAX_SHADOW_MIN_ELEVATION, PARALLAX_SHADOW_FULL_ELEVATION, lightTS.z));
+}
+
+// Tangent-space direction of the body's direct light. Resolved with dominantCelestialLight — the same
+// function raygen's celestial NEE uses for celestialLight.dir — so the self-shadow always points away
+// from the body that is actually lighting the surface (including moon dominance and End flashes). A
+// non-positive halfAngle means no celestial body is lighting, and maps to lightTS.z == 0 (no shadow).
+float3 parallaxShadowLightTS(float3 n, float3 T, float3 B) {
+    ConstPtr<WorldPush> push = ConstPtr<WorldPush>(pc.worldPushAddr);
+    CelestialLight light = dominantCelestialLight(skyState(push[0]), transmittanceLut);
+    if (light.halfAngle <= 0.0) {
+        return float3(0.0, 0.0, 0.0);
+    }
+    return float3(dot(light.dir, T), dot(light.dir, B), dot(light.dir, n));
 }
 
 // One column of the height field: the stored surface depth at a texel's centre, wrapped across the
@@ -349,10 +355,9 @@ float columnDepth(uint page, float2 pageUvMin, float2 pageUvScale, float lod, fl
     return 1.0 - samplePageNormalAo(page, pageUvMin + wrapSpriteUv(uv) * pageUvScale, lod).a;
 }
 
-// Where to shade a height-mapped face, and how much light its own relief lets through. A ray that
-// never leaves its starting column keeps the flat mapping — no relief was exposed — but its column's
-// own depth still self-shadows: a face-on view of a groove bottom is exactly where contact shading
-// has to show.
+// Where to shade a height-mapped face, and how much of the directional celestial light its relief
+// lets through. A ray that lands without leaving its starting column keeps the flat UV mapping — no
+// relief was exposed — while a ray that crossed columns shades the reached column's texel centre.
 ParallaxSample sampleParallax(MaterialHeader header, uint page, float2 localUv, float lod, float maxLod,
         float3 n, float3 T, float3 B, float3 vdir, float depthScale) {
     ParallaxSample result = untouchedParallax(localUv);
@@ -399,8 +404,6 @@ ParallaxSample sampleParallax(MaterialHeader header, uint page, float2 localUv, 
     for (int i = 0; i < layers; i++) {
         if (field <= t) {
             // The ray entered this column already below its ceiling: it struck the crossed face.
-            // The shadow walk climbs from that ceiling, the top of the face — starting at the
-            // boundary depth would shadow the wall by its own column.
             wallHit = true;
             hitDepth = field;
             landed = true;
@@ -438,16 +441,19 @@ ParallaxSample sampleParallax(MaterialHeader header, uint page, float2 localUv, 
     // enter it, facing back along that boundary's own axis; its strength is the height step across
     // the face, so sandstone strata (~0.14) and bark plateaus (~0.2) read as cut faces while stone's
     // noise (≤0.04) keeps its normal map.
+    float2 cellCentre = wrapSpriteUv((texel + 0.5) / grid);
+    // Self-shadow from the landed column's own centre and ceiling depth (including face-on landings):
+    // every pixel that lands on the same texel column shares one walk and one visibility, so the
+    // shadow stays quantised to the very texel blocks the march shades — no intra-column speckle.
+    if ((pc.materialToggles & MATERIAL_TOGGLE_PARALLAX_SHADOW) != 0u) {
+        result.shadow = parallaxShadow(page, pageUvMin, pageUvScale, cellCentre, hitDepth,
+                marchLod, reach * PARALLAX_SHADOW_REACH_SCALE, style, parallaxShadowLightTS(n, T, B));
+    }
     if (move.x == 0.0 && move.y == 0.0) {
-        // The ray never left its starting column (a face-on view): the flat mapping stays — no relief
-        // was exposed — but the column's own depth still casts a contact shadow toward a low light.
-        result.shadow = parallaxShadow(page, pageUvMin, pageUvScale, localUv, hitDepth, marchLod,
-                n, T, B);
+        // Never left the starting column: flat UV mapping stays, no wall was exposed.
         return result;
     }
-    float2 displaced = wrapSpriteUv((texel + 0.5) / grid);
-    result.uv = displaced;
-    result.shadow = parallaxShadow(page, pageUvMin, pageUvScale, displaced, hitDepth, marchLod, n, T, B);
+    result.uv = cellCentre;
     if (wallHit) {
         result.wallDir = -normalize(move);
         result.wallAmount = smoothstep(PARALLAX_WALL_GRADIENT * 0.33, PARALLAX_WALL_GRADIENT,
@@ -473,9 +479,9 @@ struct Surface {
     float emission;
     float sss;
     float ao;
-    // Fraction of the directional light that reaches this texel through the surface's own height field.
-    // Folded into albedo where the material's _n AO already goes: a path tracer has no per-light shader to
-    // multiply, and this is the same kind of quantity — occlusion of the light by the surface itself.
+    // Fraction of the directional celestial light that reaches this texel through its own height field.
+    // Carried on payload.flags to raygen's celestial NEE, never folded into albedo — block lights, sky
+    // irradiance and the RR albedo guide must not inherit one light direction's occlusion.
     float shadow;
 };
 
@@ -634,6 +640,15 @@ Surface evaluateMaterial(MaterialHeader header, float2 atlasUv, float lod, float
         surface.sss = lerp(surface.sss, 0.0, puddle);
         surface.albedoScale *= lerp(float3(1.0, 1.0, 1.0),
                 float3(PUDDLE_ALBEDO_SCALE, PUDDLE_ALBEDO_SCALE, PUDDLE_ALBEDO_SCALE), puddle);
+    }
+    // Specular reflection controls. Applied last so the dials scale the surface's final response,
+    // including wet and pooled ground, and only to opaque materials: glass and water keep their
+    // Fresnel interface, whose reflection is a branch decision rather than a GGX F0. Scaling the
+    // returned parameters reaches every consumer at once (sun/moon NEE, emitter RIS, continuation
+    // sampling and the RR specular guides) because they all read the payload this function fills.
+    if (header.model == MATERIAL_OPAQUE) {
+        surface.f0 = min(surface.f0 * pc.specularReflection, float3(1.0));
+        surface.roughness = clamp(surface.roughness / max(pc.specularGloss, 0.01), 0.0, 1.0);
     }
     return surface;
 }
@@ -928,7 +943,7 @@ void main(inout Payload payload, in BuiltInTriangleIntersectionAttributes attr) 
             albedo = bt709ToAcesCg(displacedOptical);
         }
 
-        packAlbedo(payload, albedo * surface.ao * surface.shadow * surface.albedoScale);
+        packAlbedo(payload, albedo * surface.ao * surface.albedoScale);
         packNormal(payload, n);
         payload.hitT = RayTCurrent();
         // Per-vertex motion vector: interpolate the captured per-vertex displacement with the same
@@ -956,6 +971,7 @@ void main(inout Payload payload, in BuiltInTriangleIntersectionAttributes attr) 
                 emission, sss, header.params.z, header.params.w,
                 materialEmissionSource(header, emission));
         payloadSetDielectric(payload, material, entering);
+        packReliefShadow(payload, surface.shadow);
         // Vanilla draws the enchantment glint as an extra additive pass (BlendFunction.GLINT, src*src + dst)
         // over the very model face just shaded, which is why the capture attached it here instead of
         // capturing it as geometry of its own. Resolve its pattern against this face's own model UV, so it
@@ -1070,7 +1086,7 @@ void main(inout Payload payload, in BuiltInTriangleIntersectionAttributes attr) 
         // Translucent blocks (glass, ice, …) are breakable too — apply the same overlay here, reusing
         // gtex (already sampled above) rather than re-fetching blockAlbedoAtlas.
         packAlbedo(payload, bt709ToAcesCg(applyBreaking(
-                opticalColor709 * glassSurface.ao * glassSurface.shadow * glassSurface.albedoScale,
+                opticalColor709 * glassSurface.ao * glassSurface.albedoScale,
                 rayCone, WorldRayOrigin(), WorldRayDirection(), RayTCurrent(), n)));
         packNormal(payload, n);
         payload.hitT = RayTCurrent();
@@ -1088,6 +1104,7 @@ void main(inout Payload payload, in BuiltInTriangleIntersectionAttributes attr) 
                 materialHeader.params.w,
                 materialEmissionSource(materialHeader, glassSurface.emission));
         payloadSetDielectric(payload, MATERIAL_DIELECTRIC, entering);
+        packReliefShadow(payload, glassSurface.shadow);
         // Glass, ice and stained glass are cell-filling volumes, so their faces do end a medium. A pane,
         // slab or stair of the same material does not, and the mesher tags those quads.
         if ((pr.flags & TERRAIN_PRIM_THIN_DIELECTRIC) != 0u) {
@@ -1130,12 +1147,12 @@ void main(inout Payload payload, in BuiltInTriangleIntersectionAttributes attr) 
         float2 displacedUv = materialHeader.albedoUv.xy + surface.localUv / materialHeader.albedoUv.zw;
         albedo709 = srgbToLinear(blockAlbedoAtlas.SampleLevel(displacedUv, blockLod).rgb) * tint709;
     }
-    packAlbedo(payload, unpackAlbedo(payload) * surface.ao * surface.shadow * surface.albedoScale);
+    packAlbedo(payload, unpackAlbedo(payload) * surface.ao * surface.albedoScale);
     // Block-breaking overlay: opaque/cutout terrain (water skips — fluids aren't breakable). Evaluate
     // it after normal mapping so decal projection uses the final shading orientation.
     if (material != MATERIAL_WATER) {
         packAlbedo(payload, bt709ToAcesCg(applyBreaking(
-                albedo709 * surface.ao * surface.shadow * surface.albedoScale, rayCone, WorldRayOrigin(),
+                albedo709 * surface.ao * surface.albedoScale, rayCone, WorldRayOrigin(),
                 WorldRayDirection(), RayTCurrent(), n)));
     }
     packNormal(payload, n);
@@ -1144,6 +1161,7 @@ void main(inout Payload payload, in BuiltInTriangleIntersectionAttributes attr) 
             surface.emission, surface.sss, materialHeader.params.z, materialHeader.params.w,
             materialEmissionSource(materialHeader, surface.emission));
     payloadSetDielectric(payload, material, entering);
+    packReliefShadow(payload, surface.shadow);
     // RIS emitter-NEE membership: raygen gates this emitter's direct-hit emission term (RIS covers it).
     if ((pr.flags & TERRAIN_PRIM_IN_LIGHT_BUFFER) != 0u) {
         payload.flags |= PAYLOAD_EMITTER_IN_LIST;

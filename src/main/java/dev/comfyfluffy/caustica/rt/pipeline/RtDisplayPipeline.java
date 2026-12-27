@@ -40,6 +40,8 @@ public final class RtDisplayPipeline {
     private long boundBloomSampler;
     private long boundFlareView;
     private long boundFlareSampler;
+    private long boundGodRayView;
+    private long boundGodRaySampler;
     private long boundExposureStateBuffer;
     private boolean destroyed;
 
@@ -76,10 +78,14 @@ public final class RtDisplayPipeline {
             // The lens flare chain's output; see RtLensPipeline.
             binds.get(DISPLAY_FLARE).binding(DISPLAY_FLARE).descriptorType(VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
                     .descriptorCount(1).stageFlags(VK10.VK_SHADER_STAGE_COMPUTE_BIT);
+            // The screen-space god rays chain's output; see RtGodRaysPipeline.
+            binds.get(DISPLAY_GOD_RAYS).binding(DISPLAY_GOD_RAYS)
+                    .descriptorType(VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+                    .descriptorCount(1).stageFlags(VK10.VK_SHADER_STAGE_COMPUTE_BIT);
 
             VkDescriptorPoolSize.Buffer poolSizes = VkDescriptorPoolSize.calloc(3, stack);
             poolSizes.get(0).type(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE).descriptorCount(4);
-            poolSizes.get(1).type(VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER).descriptorCount(5);
+            poolSizes.get(1).type(VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER).descriptorCount(6);
             poolSizes.get(2).type(VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER).descriptorCount(1);
 
             return new RtDisplayPipeline(ctx, RtComputePipelineSupport.createSingleSetPipeline(
@@ -90,7 +96,8 @@ public final class RtDisplayPipeline {
     public void setImages(long outputImageView, long rtImageView, long exposureImageView, long hdrImageView,
                            long lutView, long lutSampler, long hdrLutView, long hdrLutSampler,
                            long lookLutView, long lookLutSampler, long bloomView, long bloomSampler,
-                           long flareView, long flareSampler, RtBuffer exposureState) {
+                           long flareView, long flareSampler, long godRayView, long godRaySampler,
+                           RtBuffer exposureState) {
         if (boundOutputView == outputImageView && boundRtView == rtImageView
                 && boundExposureView == exposureImageView && boundHdrView == hdrImageView
                 && boundLutView == lutView && boundLutSampler == lutSampler
@@ -98,6 +105,7 @@ public final class RtDisplayPipeline {
                 && boundLookLutView == lookLutView && boundLookLutSampler == lookLutSampler
                 && boundBloomView == bloomView && boundBloomSampler == bloomSampler
                 && boundFlareView == flareView && boundFlareSampler == flareSampler
+                && boundGodRayView == godRayView && boundGodRaySampler == godRaySampler
                 && boundExposureStateBuffer == exposureState.handle) {
             return;
         }
@@ -121,6 +129,9 @@ public final class RtDisplayPipeline {
                     .imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
             VkDescriptorImageInfo.Buffer flareInfo = VkDescriptorImageInfo.calloc(1, stack);
             flareInfo.get(0).imageView(flareView).sampler(flareSampler)
+                    .imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
+            VkDescriptorImageInfo.Buffer godRayInfo = VkDescriptorImageInfo.calloc(1, stack);
+            godRayInfo.get(0).imageView(godRayView).sampler(godRaySampler)
                     .imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
             VkDescriptorBufferInfo.Buffer stateInfo = VkDescriptorBufferInfo.calloc(1, stack);
             stateInfo.get(0).buffer(exposureState.handle).offset(0).range(exposureState.size);
@@ -149,6 +160,10 @@ public final class RtDisplayPipeline {
             writes.get(DISPLAY_FLARE).sType$Default().dstSet(gpu.descriptorSet()).dstBinding(DISPLAY_FLARE)
                     .descriptorCount(1).descriptorType(VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
                     .pImageInfo(flareInfo);
+            writes.get(DISPLAY_GOD_RAYS).sType$Default().dstSet(gpu.descriptorSet())
+                    .dstBinding(DISPLAY_GOD_RAYS)
+                    .descriptorCount(1).descriptorType(VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+                    .pImageInfo(godRayInfo);
             VK10.vkUpdateDescriptorSets(ctx.vk(), writes, null);
         }
         boundOutputView = outputImageView;
@@ -165,6 +180,8 @@ public final class RtDisplayPipeline {
         boundBloomSampler = bloomSampler;
         boundFlareView = flareView;
         boundFlareSampler = flareSampler;
+        boundGodRayView = godRayView;
+        boundGodRaySampler = godRaySampler;
         boundExposureStateBuffer = exposureState.handle;
     }
 
@@ -186,6 +203,9 @@ public final class RtDisplayPipeline {
      * <p>{@code lensStrength} scales the flare image added after bloom; 0 skips the fetch, which is
      * what the pass does when the lens chain is off and that image holds no valid contents.
      *
+     * <p>{@code godRayStrength} scales the screen-space god rays image added after the flare, under the
+     * same rule: 0 skips the fetch because the image is only written while that chain ran.
+     *
      * <p>{@code dropletStrength} is the rain drop field's density on the camera, 0 when the eye is
      * dry; {@code dropletTime} is the field's own clock (frozen while the lens dries),
      * {@code dropletDryTime} the seconds spent drying (the leftovers slide on at 35% less speed),
@@ -193,7 +213,8 @@ public final class RtDisplayPipeline {
      */
     public void dispatch(VkCommandBuffer cmd, int width, int height, boolean hdrEnabled, int lutSize,
                          float gamma, float hdrPeakNits, boolean lookEnabled, int lookLutSize,
-                         float bloomStrength, float lensStrength, boolean advancedGrading, float agxGain,
+                         float bloomStrength, float lensStrength, float godRayStrength,
+                         boolean advancedGrading, float agxGain,
                          float agxSaturation, float agxContrast, float agxRange, boolean purkinjeEnabled,
                          float purkinjeStrength, float dropletStrength, float dropletTime,
                          float dropletFade, float dropletDryTime) {
@@ -205,7 +226,7 @@ public final class RtDisplayPipeline {
                     lookEnabled ? 1 : 0, (float) lookLutSize, bloomStrength,
                     advancedGrading ? 1 : 0, agxGain, agxSaturation, agxContrast, agxRange,
                     purkinjeEnabled ? 1 : 0, purkinjeStrength, lensStrength,
-                    dropletStrength, dropletTime, dropletFade, dropletDryTime).write(push);
+                    dropletStrength, dropletTime, dropletFade, dropletDryTime, godRayStrength).write(push);
             VK10.vkCmdPushConstants(cmd, gpu.pipelineLayout(), VK10.VK_SHADER_STAGE_COMPUTE_BIT, 0, push);
             VK10.vkCmdDispatch(cmd, (width + 15) / 16, (height + 15) / 16, 1);
         }

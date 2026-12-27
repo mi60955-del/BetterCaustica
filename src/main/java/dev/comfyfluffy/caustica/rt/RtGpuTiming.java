@@ -44,7 +44,7 @@ public final class RtGpuTiming {
      */
     private static final String[] NAMES = {
             "setup", "skyLut", "tracePrimary", "traceIndirect", "focusMeter", "dlss", "rain", "exposure",
-            "bloom", "lens", "display", "dofPost", "copy"
+            "bloom", "lens", "godRays", "motionBlur", "glare", "display", "dofPost", "copy"
     };
     private static final int MAX_MARKS = NAMES.length;
 

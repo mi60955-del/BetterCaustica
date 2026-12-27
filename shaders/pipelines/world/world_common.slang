@@ -77,6 +77,15 @@ public struct WorldPushConstants {
     // Emitter candidates per pixel for the RTXDI initial reservoir: drawn from the same section light
     // grid and global alias table the renderer's emitter RIS uses, so it tracks that sampler's quality.
     public uint rtxdiSamples;
+    // Specular reflection controls, read during closest-hit material evaluation so the sun/moon NEE,
+    // emitter RIS, traced reflection and RR specular guides all receive one scaled material. The first
+    // multiplies F0 (clamped at 1), the second divides GGX roughness alpha; both are 1 at the authored
+    // material and higher values brighten or sharpen its mirror response.
+    public float specularReflection;
+    public float specularGloss;
+    // Strength of the single-bounce mirror light path: celestial light reflected once off a near-mirror
+    // surface onto a receiver. 0 disables the probe rays entirely; 1 is the physically scaled response.
+    public float mirrorBounceStrength;
 };
 
 // materialToggles bits. Each one gates a material feature the renderer would otherwise apply whenever the
@@ -103,7 +112,6 @@ public static const int PARALLAX_STYLE_SHARP = 1;
 public static const uint WORLD_FLAG_FOG = 1u << 7u;           // air fog: height fog + the patchy band
 public static const uint WORLD_FLAG_CLOUD = 1u << 8u;         // visible cloud layer (marched or flat)
 public static const uint WORLD_FLAG_WATER_FOG = 1u << 9u;     // the water body's own in-scatter
-public static const uint WORLD_FLAG_VOLUME_SHADOW = 1u << 10u; // the water body's sun probe
 // The rain's own aerial perspective (volume.slang's rain section). Independent of WORLD_FLAG_FOG: it
 // is not the height fog dialled up, it is the aerosol a downpour carries, and it is up for exactly as
 // long as the weather is raining. The host keeps such a frame off the volume-free raygen records:
@@ -322,8 +330,7 @@ public struct WorldPush {
     // the origin) and ABSOLUTE Y (the deck altitude is a world height); w the rain level.
     public float4   cloudWorld;
     // x wind speed (scales the clock the deck's drift runs on), y rain response (how strongly weather
-    // closes and thickens the deck), z the cloud-shadow look switch (0 = shadows on), w the step budget
-    // of the secondary rays that cross the deck (bounce and sky rays, which the reconstruction averages).
+    // closes and thickens the deck), z the cloud-shadow look switch (0 = shadows on), w unused.
     public float4   cloudParams;
     // Accumulated wind displacement of the two cloud layers, in blocks, in the direction the wind field
     // is sampled (the visible pattern travels the opposite way). The host integrates each layer's speed
@@ -633,9 +640,19 @@ public static const uint PAYLOAD_DIELECTRIC_ENTERING = 8u;
 // absorbed at the crossing (see primary.rgen's dielectric interface).
 public static const uint PAYLOAD_DIELECTRIC_THIN = 1024u;
 // Set on the camera segment of a frame whose deck was marched at half resolution: the miss must read
-// cloud_half.rgen's image for this pixel instead of walking the deck itself. Every other ray keeps its
-// own march, because its direction is not this pixel's.
+// cloud_half.rgen's image for this pixel instead of walking the deck itself. Only meaningful on a ray
+// that also carries PAYLOAD_SKY_CLOUDS.
 public static const uint PAYLOAD_CLOUD_EXTERNAL = 8192u;
+// Set only on the camera segment's radiance trace (bounce 0 of the primary continuation). The sky miss
+// synthesizes the visible cloud layer only for this flag, so reflections, refractions and diffuse
+// continuations that escape to the sky return the bare atmosphere without marching the cloud deck.
+// Bit 24 sits above PAYLOAD_RELIEF_SHADOW's bits 16..23 and clear of every hit-time flag.
+public static const uint PAYLOAD_SKY_CLOUDS = 1u << 24u;
+// Set on a hit whose height field occludes the directional celestial light. Bits 16..23 carry unorm8
+// visibility for the raygen's celestial NEE transmittance; riding flags leaves the albedo lane and the
+// payload size untouched. Write after payloadSetPacked, which resets flags.
+public static const uint PAYLOAD_RELIEF_SHADOW = 16384u;
+public static const uint PAYLOAD_RELIEF_SHADOW_SHIFT = 16u;
 // Set on a trace whose ONLY consumer is the guide buffers (Pass A's primary trace and every guide
 // probe). Alpha coverage then has to resolve deterministically: the diffuse-albedo guide is what
 // DLSS-RR demodulates against, and a coverage that flips per pixel per frame is a demodulation signal
@@ -819,6 +836,14 @@ public float3 unpackAlbedo(Payload p) {
 public void packAlbedo(inout Payload p, float3 albedo) {
     p.surface0 = packHalf2(albedo.xy);
     p.surface1 = (p.surface1 & 0xFFFF0000u) | (f32tof16(albedo.z) & 0xFFFFu);
+}
+
+public void packReliefShadow(inout Payload p, float visibility) {
+    if (visibility >= 1.0) {
+        return;
+    }
+    uint q = uint(clamp(visibility * 255.0 + 0.5, 0.0, 255.0));
+    p.flags |= PAYLOAD_RELIEF_SHADOW | (q << PAYLOAD_RELIEF_SHADOW_SHIFT);
 }
 
 public float3 unpackNormal(Payload p) {

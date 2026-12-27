@@ -66,6 +66,23 @@ Bundled AMD SDK runtime libraries may include files matching:
 Caustica's `ffxshim` native library is project-owned glue code and follows
 Caustica's project license.
 
+## Intel Open Image Denoise (OIDN)
+
+The photography module can bundle Intel's Open Image Denoise CPU runtime, which
+provides optional denoising for traced camera frames. OIDN is Copyright (C)
+2018 Intel Corporation and is distributed under the Apache License, Version 2.0
+(<https://github.com/RenderKit/oidn/blob/v2.5.0/LICENSE.txt>):
+
+<https://www.apache.org/licenses/LICENSE-2.0>
+
+Bundled OIDN runtime libraries may include files matching:
+
+- `bettercaustica_photo/natives/windows-x64/OpenImageDenoise.dll`
+- `bettercaustica_photo/natives/windows-x64/OpenImageDenoise_core.dll`
+- `bettercaustica_photo/natives/windows-x64/OpenImageDenoise_device_cpu.dll`
+- `bettercaustica_photo/natives/windows-x64/tbb12.dll`
+- `bettercaustica_photo/natives/windows-x64/tbbbind*.dll`
+
 ## CIE photometric and colorimetric data
 
 Caustica's dark-adaptation (Purkinje) shift is baked from two CIE data tables vendored under

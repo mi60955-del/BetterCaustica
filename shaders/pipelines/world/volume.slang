@@ -12,7 +12,6 @@ import world_common;
 import world_core;
 import medium;
 import math;
-import trace;
 import sky;
 import water;
 import bindings;
@@ -129,8 +128,9 @@ public void itrpRainFog(float3 rd, float distance, inout float3 throughput, inou
 // ---- The water body's in-scatter ---------------------------------------------------------------
 //
 // The body's own glow — the reason a submerged view has depth instead of reading as a dark window —
-// lit by the sky above the surface exactly once per segment. It attenuates nothing: the throughput
-// keeps its per-channel Beer-Lambert attenuation through the caller.
+// lit by the sky above the surface plus an unoccluded sun lobe, once per camera segment. No shadow
+// ray is traced: terrain never carves shafts out of the water haze. It attenuates nothing itself: the
+// throughput keeps its per-channel Beer-Lambert attenuation through the caller.
 //
 // The constant medium makes the single-scatter integral exact rather than marched, in the per-channel
 // extinction (so the tint of a deep body survives instead of being averaged into a grey milk):
@@ -175,23 +175,15 @@ public float3 waterSegmentInScatter(float3 ro, float3 rd, float t, float2 pix, M
     float upF = smoothstep(-0.2, 0.6, rd.y);
     float3 light = worldPush.water1.z * WATER_SURFACE_TRANSMIT
             * lerp(WATER_AMBIENT_DOWN, WATER_AMBIENT_UP, upF) * skyRadiance;
-    bool shadow = (worldPush.flags & WORLD_FLAG_VOLUME_SHADOW) != 0u
-            && celestialLight.halfAngle > 0.0;
-    if (shadow) {
+    if (celestialLight.halfAngle > 0.0) {
+        // Closed-form sun leg from the sample midpoint up to the surface plane, plus the deck's own
+        // cloud shadow: the sun term keeps its forward-scattered lobe and its absorption through the
+        // water above it without tracing a visibility ray against terrain.
         float3 p = ro + rd * (t * 0.5);
-        VisibilityResult probe = visibility(p, celestialLight.dir, 10000.0);
-        float vis = luminance(probe.transmittance);
-        if (vis > 0.0) {
-            float3 legT = float3(1.0);
-            if (probe.waterHitT > 0.0) {
-                legT = exp(-sigmaT * probe.waterHitT);
-            }
-            // The sun leg's own absorption and the cloud deck's shadow above the surface, so overcast
-            // water loses its shaft with everything else. One shadow ray serves the whole segment.
-            float phase = hg(dot(rd, celestialLight.dir), medium.phaseG) * WATER_PHASE_ENERGY;
-            light += phase * skyRadiance
-                    * (legT * itrpCloudShadow(worldPush, p, celestialLight.dir)) * vis;
-        }
+        float sunPath = max(worldPush.water1.w - p.y, 0.0) / max(celestialLight.dir.y, 0.1);
+        float3 legT = exp(-sigmaT * min(sunPath, 512.0));
+        float phase = hg(dot(rd, celestialLight.dir), medium.phaseG) * WATER_PHASE_ENERGY;
+        light += phase * skyRadiance * legT * itrpCloudShadow(worldPush, p, celestialLight.dir);
     }
     float3 depthT = exp(-sigmaT * max(worldPush.water1.w - ro.y, 0.0));
     float3 ratio = sigmaS / sigmaT;

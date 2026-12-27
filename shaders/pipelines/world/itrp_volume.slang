@@ -167,11 +167,10 @@ public struct VolumeParams {
     // Shared cloud/fog clock, read only by the per-ray march jitter; the drift lanes below carry the
     // advection, which the host integrates so a speed change cannot rephase it.
     public float time;
-    // Frame-cost budgets (WorldPush.volumeCost / cloudParams.w), floored on the CPU: a march distance,
-    // an empty-space step multiplier and the secondary rays' step count.
+    // Frame-cost budgets (WorldPush.volumeCost), floored on the CPU: a march distance and an
+    // empty-space step multiplier.
     public float maxMarch;
     public float emptyStep;
-    public int bounceSteps;
     // Wind displacement of the two layers (blocks, see WorldPush.cloudMotion), the tower lean rotated
     // to that wind, and the fractional world anchors of the three procedural fields plus the flat
     // layer's grid phase. See WorldPush.cloudAnchor / cloudField.
@@ -209,7 +208,6 @@ public VolumeParams itrpVolumeParams(WorldPush w) {
     // through the settings screen cannot produce them either.
     p.maxMarch = max(w.volumeCost.x, 100.0);
     p.emptyStep = max(w.volumeCost.y, 1.0);
-    p.bounceSteps = clamp(int(w.cloudParams.w), 4, 48);
     p.deckDrift = w.cloudMotion.xy;
     p.flatDrift = w.cloudMotion.zw;
     p.lean = w.cloudLean;
@@ -332,14 +330,13 @@ float2 volumeSpan(float camY, float3 dir, VolumeParams p) {
 // handful of taps along the light, each step 1.6x the last, accumulating the density the light has to
 // cross; the first two taps take the eroded field, the rest the shape alone.
 float volumeSunScatter(float3 pos, float3 camera, float3 light, float cosTheta, float d, float h,
-                       VolumeParams p, bool detail) {
+                       VolumeParams p) {
     float optical = 0.0;
     float stepLen = 0.06 * p.thickness;
     float3 s = pos;
-    int taps = detail ? 5 : 3;
-    for (int i = 0; i < taps; i++) {
+    for (int i = 0; i < 5; i++) {
         float3 q = s + light * stepLen * 0.5;
-        optical += volumeDensity(q, volumeHeight(q, camera, p), detail && i < 2, p).y * stepLen;
+        optical += volumeDensity(q, volumeHeight(q, camera, p), i < 2, p).y * stepLen;
         s += light * stepLen;
         stepLen *= 1.6;
     }
@@ -362,9 +359,9 @@ float volumeSunScatter(float3 pos, float3 camera, float3 light, float cosTheta, 
     return scatter * lerp(0.35, 1.0, smoothstep(0.0, 0.7, h)) * (1.0 - 0.6 * p.rain);
 }
 
-// Composites the deck over `background`. Camera rays march with detail erosion and a full light
-// march; secondary rays take the cheap height estimate and no light march, since the reconstruction
-// averages them. `scale` is the reference-unit bridge (itrpCloudUnitScale).
+// Composites the deck over `background`. Only camera-segment rays integrate the deck (the camera sky
+// miss and the half-resolution camera pass), so every march runs with detail erosion and a full light
+// march. `scale` is the reference-unit bridge (itrpCloudUnitScale).
 //
 // `skyLow` / `skyHigh` are the two halves of this frame's own sky — irradiance on a downward- and an
 // upward-facing surface, divided by pi so they are mean radiances, and divided by `scale` so they come
@@ -374,7 +371,7 @@ float volumeSunScatter(float3 pos, float3 camera, float3 light, float cosTheta, 
 // express that split, and the reference atmosphere it used to come from dies below the horizon.
 public float3 itrpVolumeClouds(float3 background, float3 dir, float3 light, float3 sunBeam,
                                float3 skyLow, float3 skyHigh,
-                               float3 camera, bool cameraRay, VolumeParams p, float scale,
+                               float3 camera, VolumeParams p, float scale,
                                out float3 radiance, out float transmittance, out float rawTransmittance) {
     radiance = float3(0.0, 0.0, 0.0);
     transmittance = 1.0;
@@ -386,12 +383,9 @@ public float3 itrpVolumeClouds(float3 background, float3 dir, float3 light, floa
     span.y = min(span.y, span.x + p.maxMarch);
 
     // Step budget: the deck is sampled this many times across the span, fewer near the zenith where a
-    // steep ray already resolves the deck's height finely. Bounce rays are averaged by the
-    // reconstruction, so they take their own budget.
+    // steep ray already resolves the deck's height finely.
     float vertical = sqrt(abs(dir.y));
-    int steps = cameraRay
-            ? clamp(int(floor(lerp(20.0, 12.0, saturate(vertical * 1.4 - 0.4)) * p.quality)), 8, 64)
-            : p.bounceSteps;
+    int steps = clamp(int(floor(lerp(20.0, 12.0, saturate(vertical * 1.4 - 0.4)) * p.quality)), 8, 64);
     float rayLength = span.y - span.x;
     float dt = rayLength / float(steps);
     float jitter = volumeHash(dir * 4099.0 + p.time * 13.7);
@@ -415,7 +409,7 @@ public float3 itrpVolumeClouds(float3 background, float3 dir, float3 light, floa
         if (travelled >= rayLength) break;
         float3 pos = camera + dir * (span.x + travelled);
         float h = volumeHeight(pos, camera, p);
-        float2 d = volumeDensity(pos, h, cameraRay, p);
+        float2 d = volumeDensity(pos, h, true, p);
         if (d.y <= 1e-4) {
             travelled += dt * p.emptyStep;
             continue;
@@ -425,8 +419,8 @@ public float3 itrpVolumeClouds(float3 background, float3 dir, float3 light, floa
         // The light march only runs where this step visibly contributes: a step adding under 0.1% of
         // the pixel, or one behind 95% opacity (all later steps together add under 5%), takes the
         // cheap estimate.
-        float sun = cameraRay && T > 0.05 && T * (1.0 - stepT) > 0.001
-                ? volumeSunScatter(pos, camera, light, cosTheta, d.y, h, p, true)
+        float sun = T > 0.05 && T * (1.0 - stepT) > 0.001
+                ? volumeSunScatter(pos, camera, light, cosTheta, d.y, h, p)
                 : lerp(0.35, 1.0, h) * 0.6 * (1.0 - 0.6 * p.rain);
         // A sample low in the deck is lit by the sky below it and one at the top by the sky above, so
         // the deck reads warm at its base and cold at its crown whenever those two differ — which is
@@ -809,7 +803,7 @@ public void itrpFogLayer(float3 roRebased, float3 rd, float distance, inout floa
                          inout float3 radiance, inout uint seed) {
     // The no-march twin compiles the band's march out entirely, so a frame that selects that
     // record does not pay its registers. The uniform fog still applies — it is one sample, not a march —
-    // so the record is a fog-only tier rather than a fog-free one.
+    // so the record keeps the height fog while dropping the band.
 #if !defined(CAUSTICA_NO_MARCH_PATH)
     float strength = worldPush.fogLayer0.w;
     if (strength <= 0.0 || distance <= 0.0) return;

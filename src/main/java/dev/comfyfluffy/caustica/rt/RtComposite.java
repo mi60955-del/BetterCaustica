@@ -14,6 +14,9 @@ import dev.comfyfluffy.caustica.client.DistantHorizonsCompat;
 import dev.comfyfluffy.caustica.mixin.CommandEncoderAccessor;
 import dev.comfyfluffy.caustica.rt.gen.DofPostGatherPushData;
 import dev.comfyfluffy.caustica.rt.gen.DofPostRecombinePushData;
+import dev.comfyfluffy.caustica.rt.gen.GlareCompositePushData;
+import dev.comfyfluffy.caustica.rt.gen.GlareScreenPushData;
+import dev.comfyfluffy.caustica.rt.gen.GodRaysPushData;
 import dev.comfyfluffy.caustica.rt.gen.LensFlarePushData;
 import dev.comfyfluffy.caustica.rt.gen.LensSourcePushData;
 import dev.comfyfluffy.caustica.rt.gen.RainPushData;
@@ -46,6 +49,7 @@ import org.joml.Matrix4f;
 import org.joml.Matrix4fc;
 import org.joml.Vector3f;
 import org.joml.Vector3fc;
+import org.joml.Vector4f;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.vulkan.KHRSynchronization2;
@@ -74,7 +78,10 @@ import dev.comfyfluffy.caustica.rt.material.RtMaterialOverrides;
 import dev.comfyfluffy.caustica.rt.material.RtMaterialRegistry;
 import dev.comfyfluffy.caustica.rt.pipeline.RtDebugPresentPipeline;
 import dev.comfyfluffy.caustica.rt.pipeline.RtBloomPipeline;
+import dev.comfyfluffy.caustica.rt.pipeline.RtGlarePipeline;
+import dev.comfyfluffy.caustica.rt.pipeline.RtGodRaysPipeline;
 import dev.comfyfluffy.caustica.rt.pipeline.RtLensPipeline;
+import dev.comfyfluffy.caustica.rt.pipeline.RtMotionBlurPipeline;
 import dev.comfyfluffy.caustica.rt.pipeline.RtSkyLut;
 import dev.comfyfluffy.caustica.rt.pipeline.RtDisplayPipeline;
 import dev.comfyfluffy.caustica.rt.pipeline.RtDofPostPipeline;
@@ -173,9 +180,77 @@ public final class RtComposite {
     private static final float AURORA_FADE_SECONDS = 2.0f;
     /** Ceiling on the drop count, so an out-of-range density in the TOML cannot run away with the draw. */
     private static final int RAIN_MAX_DROPS = 12000;
+    // The god rays' gather target fades out between this far outside the frame and this far inside it,
+    // so a sun crossing the frame edge arrives as a widening glow rather than a hard pop.
+    private static final float GOD_RAY_EDGE_MARGIN = 0.25f;
+    // Lens glare keeps solar flare alive further off-screen than god rays because lens ghosts and
+    // diffraction spikes still enter the frame from a sun just beyond the border.
+    private static final float GLARE_EDGE_MARGIN = 0.35f;
+    private static final float GLARE_EDGE_FULL = 0.05f;
+    private static final float GLARE_ELEVATION_FADE = 0.05f;
+    private static final float GOD_RAY_EDGE_FULL = 0.10f;
+    // The sun's elevation fade: it is fully on this far above the horizon and gone this far below it.
+    private static final float GOD_RAY_ELEVATION_FADE = 0.05f;
 
     private static int debugView() {
         return CausticaConfig.Rt.Composite.DEBUG_VIEW.value();
+    }
+
+    /**
+     * Whether this frame runs the motion blur gather and feeds its result to the display mapper. Read
+     * identically in render() (which binds the mapper's source view) and recordFrame() (which records
+     * the pass), so descriptor binding and dispatch can never disagree on the same frame.
+     */
+    /** Whether this photo still frame blurs the accumulated mean with the saved pre-pause velocity field. */
+    private boolean shouldBlurPhotoMean() {
+        int view = debugView();
+        return RtStillRender.INSTANCE.photoBlurMeanRequested()
+                && CausticaConfig.Rt.MotionBlur.ENABLED.value()
+                && motionBlurPipeline != null && motionBlurImage != null
+                && motionBlurVelocity != null && motionBlurTile != null
+                && gDepth != null && gMotion != null
+                && (view == 0 || view == DEBUG_VIEW_RTXDI);
+    }
+
+    private boolean shouldGlare() {
+        int view = debugView();
+        return CausticaConfig.Rt.Glare.ENABLED.value()
+                && glarePipeline != null && glareComposedImage != null
+                && glareScreenImage != null && glareLevels.length == RtGlarePipeline.LEVELS
+                && CausticaConfig.Rt.Glare.STRENGTH.value() > 0.0f
+                && hasAnyGlareEffectEnabled()
+                && (view == 0 || view == DEBUG_VIEW_RTXDI);
+    }
+
+    private static boolean hasAnyGlareEffectEnabled() {
+        return CausticaConfig.Rt.Glare.BLOOM.value() > 0.0f
+                || CausticaConfig.Rt.Glare.SOFT_FOCUS.value() > 0.0f
+                || CausticaConfig.Rt.Glare.BLOOM_FOG.value() > 0.0f
+                || CausticaConfig.Rt.Glare.VEILING_GLARE.value() > 0.0f
+                || CausticaConfig.Rt.Glare.POINT_SPREAD.value() > 0.0f
+                || CausticaConfig.Rt.Glare.HALATION.value() > 0.0f
+                || CausticaConfig.Rt.Glare.STARBURST.value() > 0.0f
+                || CausticaConfig.Rt.Glare.GHOSTS.value() > 0.0f
+                || CausticaConfig.Rt.Glare.STREAK.value() > 0.0f;
+    }
+
+    /** The scene-linear image the display mapper reads this frame, after optional glare composite. */
+    private RtImage displayMapperSource() {
+        if (glareActive && glareComposedImage != null) {
+            return glareComposedImage;
+        }
+        return (shouldMotionBlur() || blurPhotoMeanFrame) ? motionBlurImage : stillSource;
+    }
+
+    private boolean shouldMotionBlur() {
+        int view = debugView();
+        return CausticaConfig.Rt.MotionBlur.ENABLED.value()
+                && motionBlurPipeline != null && motionBlurImage != null
+                && gDepth != null && gMotion != null
+                && (CausticaConfig.Rt.MotionBlur.CAMERA_STRENGTH.value() > 0.0f
+                        || CausticaConfig.Rt.MotionBlur.OBJECT_STRENGTH.value() > 0.0f)
+                && !RtStillRender.INSTANCE.active()
+                && (view == 0 || view == DEBUG_VIEW_RTXDI);
     }
 
     private static int spp() {
@@ -204,12 +279,12 @@ public final class RtComposite {
     // Puddle cells repeat every 4096 blocks, which is what makes this reduction invisible; the wave field
     // used to share it and no longer does.
     private static final int PUDDLE_ANCHOR_MASK = 4095;
-    // worldPush.flags bits mirrored from world_common.slang (VolumeFogTest checks the two sides agree).
+    // worldPush.flags bits mirrored from world_common.slang.
     private static final int WORLD_FLAG_FOG = 1 << 7;
     /** Visible cloud layer: sky sheet/walk and the deck in front of geometry. */
     private static final int WORLD_FLAG_CLOUD = 1 << 8;
     /** The water body's own in-scatter: the haze a submerged path integrates through. */
-    private static final int WORLD_FLAG_WATER_FOG = 1 << 9;    private static final int WORLD_FLAG_VOLUME_SHADOW = 1 << 10;
+    private static final int WORLD_FLAG_WATER_FOG = 1 << 9;
     /**
      * The rain's own aerial perspective: the haze a downpour puts in front of everything, independent
      * of the height fog's switch.
@@ -470,6 +545,60 @@ public final class RtComposite {
     // The divisor the two lens images were allocated with, so a resolution change reaches the rebuild below
     // instead of leaving images at the old size bound to the gathers.
     private int lensDivisor;
+    // Screen-space god rays: the rays image the display mapper adds and the one-dispatch pass that
+    // gathers it. Sized like the flare image, at the display size divided by its own resolution dial.
+    private RtGodRaysPipeline godRaysPipeline;
+    private RtImage godRaysImage;
+    private int godRayDivisor;
+    // Shutter motion blur before tone mapping: weighted display-res velocity, 16x16 tile-max velocity
+    // and the linear blurred image the display mapper reads while the effect is active. All three are
+    // allocated with the rest of the display chain so toggling motion blur never rebuilds resources.
+    private RtMotionBlurPipeline motionBlurPipeline;
+    private RtImage motionBlurVelocity;
+    private RtImage motionBlurTile;
+    private RtImage motionBlurImage;
+    // Glare chain: unthresholded octave pyramid, low-res bright-pixel gather and its full-resolution
+    // composite target. The display mapper reads glareComposedImage while glareActive is latched true.
+    private RtGlarePipeline glarePipeline;
+    private RtImage[] glareLevels = new RtImage[0];
+    private RtImage glareScreenImage;
+    private RtImage glareComposedImage;
+    private int glareDivisor;
+    private float glareSunU;
+    private float glareSunV;
+    private float glareSunStrength;
+    private float glareSunHalfTan;
+    private int glareSunSquare;
+    private boolean glareActive;
+
+    // One-shot live photograph requested by the camera mod. The next live display frame integrates
+    // motion blur over the camera's shutter interval and copies displayImage directly into a host
+    // readback buffer in its own command buffer; a later endFrame reads it once the graphics-use
+    // timeline token proves the GPU copy has completed (non-blocking poll on the render thread).
+    private RtPhotoApi.Frame livePhotoSink;
+    private float livePhotoShutter = 1.0f / 60.0f;
+    private long livePhotoRequestedNano;
+    private RtBuffer livePhotoBuffer;
+    private int livePhotoWidth, livePhotoHeight;
+    private boolean livePhotoCopyArmed, livePhotoTokenArmed;
+    private final RtGpuExecutor.TrackedGraphicsUse livePhotoUse = new RtGpuExecutor.TrackedGraphicsUse();
+    private long liveFrameLastNano;
+    private float liveFrameIntervalSeconds = 1.0f / 30.0f;
+    private final Matrix4f motionBlurInvCurViewProj = new Matrix4f();
+    // Latched once per render() before displayPipeline.setImages so binding and dispatch always agree.
+    private boolean blurPhotoMeanFrame;
+    // Pre-pause live motion guide and matrices for a motion-blurred accumulated still photo.
+    private RtImage photoMotionGuide;
+    private RtImage photoDepthGuide;
+    private final Matrix4f photoBlurCurViewProj = new Matrix4f();
+    private final Matrix4f photoBlurPrevViewProj = new Matrix4f();
+    private float photoBlurCamDeltaX, photoBlurCamDeltaY, photoBlurCamDeltaZ;
+    private float photoBlurFrameInterval = 1.0f / 30.0f;
+    private boolean photoBlurGuidesReady;
+    // This frame's gather target (display UV) and host visibility gate, set once in recordFrame.
+    private float godRaySunU;
+    private float godRaySunV;
+    private float godRaySunStrength;
     // Parallel PQ-encoded ([0,1], ST.2084) HDR display image. Written alongside displayImage only while
     // HDR output is enabled (allocated on demand for exactly that state 鈥?see ensureOutput). When the PQ
     // swapchain is active, the combined UI overlay is composited over this image, then this image is
@@ -734,6 +863,9 @@ public final class RtComposite {
     // Camera captured each frame from GameRenderer (unjittered level projection + camera rotation + pos).
     private final Matrix4f frameProjection = new Matrix4f();
     private final Matrix4f frameViewRotation = new Matrix4f();
+    // Scratch for projecting the sun: clip = projection * viewRotation * direction.
+    private final Matrix4f godRayProjView = new Matrix4f();
+    private final Vector4f godRaySunClip = new Vector4f();
     private double camX;
     private double camY;
     private double camZ;
@@ -1059,6 +1191,123 @@ public final class RtComposite {
 
     public void endFrame() {
         RtFrameStats.FRAME.end();
+        serviceLivePhoto();
+        RtStillRender.INSTANCE.beginPendingMotionPhoto();
+    }
+
+    /** Starts a one-shot live display-frame photograph whose motion blur integrates over shutterSeconds. */
+    public boolean requestLivePhoto(float shutterSeconds, RtPhotoApi.Frame sink) {
+        RenderSystem.assertOnRenderThread();
+        if (sink == null || shutterSeconds <= 0.0f || failed || livePhotoSink != null || livePhotoTokenArmed) {
+            return false;
+        }
+        if (RtStillRender.INSTANCE.active() || !shouldMotionBlur()) {
+            return false;
+        }
+        livePhotoShutter = shutterSeconds;
+        livePhotoSink = sink;
+        livePhotoRequestedNano = System.nanoTime();
+        livePhotoCopyArmed = false;
+        livePhotoTokenArmed = false;
+        return true;
+    }
+
+    /** Drops an undelivered live photograph request; an in-flight GPU copy is retired without a callback. */
+    public void cancelLivePhoto() {
+        livePhotoSink = null;
+        if (!livePhotoTokenArmed) {
+            livePhotoCopyArmed = false;
+        }
+    }
+
+    private void recordLivePhotoCopy(RtContext ctx, VkCommandBuffer cmd, MemoryStack stack) {
+        if (livePhotoSink == null || livePhotoCopyArmed || livePhotoTokenArmed) {
+            return;
+        }
+        int width = displayImage.width;
+        int height = displayImage.height;
+        long bytes = (long) width * height * 4L;
+        RtBuffer readback = ctx.createReadbackBuffer(bytes, "camera live motion photo readback");
+        VkMemoryBarrier.Buffer before = VkMemoryBarrier.calloc(1, stack);
+        before.get(0).sType$Default()
+                .srcAccessMask(VK10.VK_ACCESS_SHADER_WRITE_BIT | VK10.VK_ACCESS_TRANSFER_WRITE_BIT)
+                .dstAccessMask(VK10.VK_ACCESS_TRANSFER_READ_BIT);
+        VK10.vkCmdPipelineBarrier(cmd, VK10.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK10.VK_PIPELINE_STAGE_TRANSFER_BIT,
+                0, before, null, null);
+        VkBufferImageCopy.Buffer copy = VkBufferImageCopy.calloc(1, stack);
+        copy.get(0).imageSubresource().aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT).mipLevel(0)
+                .baseArrayLayer(0).layerCount(1);
+        copy.get(0).imageExtent().set(width, height, 1);
+        VK10.vkCmdCopyImageToBuffer(cmd, displayImage.image, VK10.VK_IMAGE_LAYOUT_GENERAL,
+                readback.handle, copy);
+        VkMemoryBarrier.Buffer toHost = VkMemoryBarrier.calloc(1, stack);
+        toHost.get(0).sType$Default()
+                .srcAccessMask(VK10.VK_ACCESS_TRANSFER_WRITE_BIT)
+                .dstAccessMask(VK10.VK_ACCESS_HOST_READ_BIT);
+        VK10.vkCmdPipelineBarrier(cmd, VK10.VK_PIPELINE_STAGE_TRANSFER_BIT, VK10.VK_PIPELINE_STAGE_HOST_BIT,
+                0, toHost, null, null);
+
+        livePhotoBuffer = readback;
+        livePhotoWidth = width;
+        livePhotoHeight = height;
+        livePhotoCopyArmed = true;
+        CausticaMod.LOGGER.info("Camera live motion frame recorded: {}x{}, shutter {} s, frame interval {} s",
+                width, height, livePhotoShutter, liveFrameIntervalSeconds);
+    }
+
+    private void serviceLivePhoto() {
+        if (!livePhotoTokenArmed || livePhotoBuffer == null) {
+            return;
+        }
+        RtContext ctx = RtContext.currentOrNull();
+        if (ctx == null) {
+            return;
+        }
+        long required = livePhotoUse.value();
+        long completed = ctx.gpuExecutor().completedGraphicsUseValue();
+        if (completed < required) {
+            // Safety valve if the renderer stops presenting for a long time: never wedge the shutter.
+            if (System.nanoTime() - livePhotoRequestedNano < 15_000_000_000L) {
+                return;
+            }
+            ctx.waitIdle();
+        }
+        livePhotoBuffer.invalidate();
+        ByteBuffer pixels = MemoryUtil.memByteBuffer(livePhotoBuffer.mapped, livePhotoWidth * livePhotoHeight * 4);
+        int width = livePhotoWidth, height = livePhotoHeight;
+        float[] rgb = new float[3 * width * height];
+        for (int y = 0; y < height; y++) {
+            // displayImage texel row 0 is the bottom of the frame (same row order copyRegion copies into
+            // mainRenderTarget and Screenshot flips), so emit top-down rows.
+            int srcRow = height - 1 - y;
+            int base = srcRow * width * 4;
+            int to = y * width * 3;
+            for (int x = 0; x < width; x++) {
+                int from = base + x * 4;
+                rgb[to] = srgbByteToLinear(pixels.get(from) & 0xFF);
+                rgb[to + 1] = srgbByteToLinear(pixels.get(from + 1) & 0xFF);
+                rgb[to + 2] = srgbByteToLinear(pixels.get(from + 2) & 0xFF);
+                to += 3;
+            }
+        }
+        livePhotoBuffer.destroy();
+        livePhotoBuffer = null;
+        livePhotoCopyArmed = false;
+        livePhotoTokenArmed = false;
+        RtPhotoApi.Frame sink = livePhotoSink;
+        livePhotoSink = null;
+        if (sink != null) {
+            try {
+                sink.accept(rgb, width, height, 1);
+            } catch (Throwable t) {
+                CausticaMod.LOGGER.error("The camera could not take the live motion photograph", t);
+            }
+        }
+    }
+
+    private static float srgbByteToLinear(int code) {
+        double value = code / 255.0;
+        return (float) (value <= 0.04045 ? value / 12.92 : Math.pow((value + 0.055) / 1.055, 2.4));
     }
 
     public boolean composite(GpuTexture nativeColor, int width, int height) {
@@ -1108,6 +1357,15 @@ public final class RtComposite {
             }
             if (lensPipeline == null) {
                 lensPipeline = RtLensPipeline.create(ctx);
+            }
+            if (godRaysPipeline == null) {
+                godRaysPipeline = RtGodRaysPipeline.create(ctx);
+            }
+            if (glarePipeline == null) {
+                glarePipeline = RtGlarePipeline.create(ctx);
+            }
+            if (motionBlurPipeline == null && CausticaConfig.Rt.MotionBlur.ENABLED.value()) {
+                motionBlurPipeline = RtMotionBlurPipeline.create(ctx);
             }
             if (skyLut == null) {
                 // Normally already created by ensureWorld before the pipeline exists at all; this only
@@ -1200,14 +1458,18 @@ public final class RtComposite {
             // hdrToneLut/lookLut may have been hot-swapped just above; setImages is a no-op if the bound
             // views already match, so this is cheap on every other frame.
             RtToneLut boundLookLut = lookLut;
-            displayPipeline.setImages(displayComposeImage.view, stillSource.view, exposure.image().view,
+            blurPhotoMeanFrame = shouldBlurPhotoMean();
+            glareActive = shouldGlare();
+            displayPipeline.setImages(displayComposeImage.view, displayMapperSource().view, exposure.image().view,
                     hdrBindingView(ctx, hdrComposeImage),
                     sdrToneLut.view(), sdrToneLut.sampler(), hdrToneLut.view(), hdrToneLut.sampler(),
                     boundLookLut.view(), boundLookLut.sampler(), bloomLevels[0].view, bloomPipeline.sampler(),
-                    lensFlareImage.view, lensPipeline.sampler(), exposure.stateBuffer());
+                    lensFlareImage.view, lensPipeline.sampler(),
+                    godRaysImage.view, godRaysPipeline.sampler(), exposure.stateBuffer());
             bloomPipeline.setImages(stillSource.view, exposure.image().view, bloomLevels);
             lensPipeline.setImages(stillSource.view, exposure.image().view, lensHotImage, lensFlareImage,
                     bloomLevels[0].view);
+            godRaysPipeline.setImages(stillSource.view, gDepth.view, exposure.image().view, godRaysImage);
             sharpenPipeline.setImages(displayImage.view, hdrBindingView(ctx, hdrDisplayImage),
                     displayComposeImage.view, hdrBindingView(ctx, hdrComposeImage));
             debugPresentPipeline.setImages(displayImage.view, gNormal.view, gAlbedo.view, gDepth.view,
@@ -1846,6 +2108,29 @@ public final class RtComposite {
             dofHdrNearImage.destroy();
             dofHdrNearImage = null;
         }
+        if (motionBlurVelocity != null) {
+            motionBlurVelocity.destroy();
+            motionBlurVelocity = null;
+        }
+        if (motionBlurTile != null) {
+            motionBlurTile.destroy();
+            motionBlurTile = null;
+        }
+        if (motionBlurImage != null) {
+            motionBlurImage.destroy();
+            motionBlurImage = null;
+        }
+        if (photoMotionGuide != null) {
+            photoMotionGuide.destroy();
+            photoMotionGuide = null;
+        }
+        if (photoDepthGuide != null) {
+            photoDepthGuide.destroy();
+            photoDepthGuide = null;
+        }
+        photoBlurGuidesReady = false;
+        blurPhotoMeanFrame = false;
+        glareActive = false;
         if (volumeDebug != null) {
             volumeDebug.destroy();
             volumeDebug = null;
@@ -1876,6 +2161,12 @@ public final class RtComposite {
                 && bloomLevels.length > 0 && exposure.ready()
                 && lensHotImage != null && lensFlareImage != null
                 && lensDivisor == CausticaConfig.Rt.Lens.RESOLUTION.value()
+                && motionBlurVelocity != null && motionBlurTile != null && motionBlurImage != null
+                && godRaysImage != null
+                && godRayDivisor == CausticaConfig.Rt.GodRays.RESOLUTION.value()
+                && glareComposedImage != null && glareScreenImage != null
+                && glareLevels.length == RtGlarePipeline.LEVELS
+                && glareDivisor == CausticaConfig.Rt.Glare.RESOLUTION.value()
                 && displayW == width && displayH == height
                 && renderSizeRrEnabled == rrEnabled && renderSizeRrQuality == rrQuality
                 && renderSizeHdrEnabled == hdrEnabled && hdrEnabled == (hdrDisplayImage != null)
@@ -1909,6 +2200,8 @@ public final class RtComposite {
             }
             destroyBloomLevels();
             destroyLensImages();
+            destroyGodRaysImage();
+            destroyGlareImages();
             if (output != null) {
                 output.destroy();
             }
@@ -2056,6 +2349,36 @@ public final class RtComposite {
                     "RT lens source " + sourceWidth + "x" + sourceHeight);
             lensFlareImage = ctx.createStorageImage(flareWidth, flareHeight, VK10.VK_FORMAT_R16G16B16A16_SFLOAT,
                     "RT lens flare " + flareWidth + "x" + flareHeight);
+            // Screen-space god rays: one image at the display size divided by its own resolution dial.
+            // Always allocated, so the display descriptor has a legal binding while the pass is off;
+            // an image of zeros is what a skipped dispatch leaves behind, and the display fetch is
+            // gated by a zero strength on exactly those frames.
+            godRayDivisor = Math.max(1, CausticaConfig.Rt.GodRays.RESOLUTION.value());
+            int raysWidth = Math.max(1, width / godRayDivisor);
+            int raysHeight = Math.max(1, height / godRayDivisor);
+            godRaysImage = ctx.createStorageImage(raysWidth, raysHeight, VK10.VK_FORMAT_R16G16B16A16_SFLOAT,
+                    "RT god rays " + raysWidth + "x" + raysHeight);
+            // Glare chain images: unthresholded 7-level octave pyramid from half size down, low-res
+            // bright-pixel screen gather and the full-resolution composite output the mapper reads.
+            glareLevels = new RtImage[RtGlarePipeline.LEVELS];
+            int glareLevelW = Math.max(1, width / 2);
+            int glareLevelH = Math.max(1, height / 2);
+            for (int level = 0; level < RtGlarePipeline.LEVELS; level++) {
+                glareLevels[level] = ctx.createStorageImage(glareLevelW, glareLevelH,
+                        VK10.VK_FORMAT_R16G16B16A16_SFLOAT,
+                        "RT glare level " + level + " " + glareLevelW + "x" + glareLevelH);
+                glareLevelW = Math.max(1, glareLevelW / 2);
+                glareLevelH = Math.max(1, glareLevelH / 2);
+            }
+            glareDivisor = Math.max(1, CausticaConfig.Rt.Glare.RESOLUTION.value());
+            int glareScreenW = Math.max(1, width / glareDivisor);
+            int glareScreenH = Math.max(1, height / glareDivisor);
+            glareScreenImage = ctx.createStorageImage(glareScreenW, glareScreenH,
+                    VK10.VK_FORMAT_R16G16B16A16_SFLOAT,
+                    "RT glare screen " + glareScreenW + "x" + glareScreenH);
+            glareComposedImage = ctx.createStorageImage(width, height,
+                    VK10.VK_FORMAT_R16G16B16A16_SFLOAT,
+                    "RT glare composed " + width + "x" + height);
             // Guide buffers match the trace (render) resolution. They are not RR-only: the indirect
             // pass reads the normal and depth history for its temporal reservoir reuse, exposure
             // metering reads depth and albedo, and the screenshot exporter reads depth and motion, so
@@ -2142,6 +2465,20 @@ public final class RtComposite {
             // front of exposure/bloom without rebinding a descriptor set mid-flight.
             stillSource = ctx.createStorageImage(width, height, VK10.VK_FORMAT_R16G16B16A16_SFLOAT,
                     "display source " + width + "x" + height);
+            int mbTileW = (width + RtMotionBlurPipeline.TILE_SIZE - 1) / RtMotionBlurPipeline.TILE_SIZE;
+            int mbTileH = (height + RtMotionBlurPipeline.TILE_SIZE - 1) / RtMotionBlurPipeline.TILE_SIZE;
+            motionBlurVelocity = ctx.createStorageImage(width, height, VK10.VK_FORMAT_R16G16_SFLOAT,
+                    "motion blur velocity " + width + "x" + height);
+            motionBlurTile = ctx.createStorageImage(mbTileW, mbTileH, VK10.VK_FORMAT_R16G16_SFLOAT,
+                    "motion blur tile velocity " + mbTileW + "x" + mbTileH);
+            motionBlurImage = ctx.createStorageImage(width, height, VK10.VK_FORMAT_R16G16B16A16_SFLOAT,
+                    "motion blur output " + width + "x" + height);
+            if (gMotion != null && gDepth != null) {
+                photoMotionGuide = ctx.createStorageImage(gMotion.width, gMotion.height,
+                        VK10.VK_FORMAT_R16G16_SFLOAT, "photo motion guide " + gMotion.width + "x" + gMotion.height);
+                photoDepthGuide = ctx.createStorageImage(gDepth.width, gDepth.height,
+                        VK10.VK_FORMAT_R32_SFLOAT, "photo depth guide " + gDepth.width + "x" + gDepth.height);
+            }
             // Also creates the 1x1 exposure image, so it stays inside the init-batch window.
             exposure.ensureResources(ctx);
         } finally {
@@ -2155,14 +2492,16 @@ public final class RtComposite {
             bindGuideImages();
         }
         RtToneLut boundLookLut = lookLut;
-        displayPipeline.setImages(displayComposeImage.view, stillSource.view, exposure.image().view,
+        displayPipeline.setImages(displayComposeImage.view, displayMapperSource().view, exposure.image().view,
                 hdrBindingView(ctx, hdrComposeImage),
                 sdrToneLut.view(), sdrToneLut.sampler(), hdrToneLut.view(), hdrToneLut.sampler(),
                 boundLookLut.view(), boundLookLut.sampler(), bloomLevels[0].view, bloomPipeline.sampler(),
-                lensFlareImage.view, lensPipeline.sampler(), exposure.stateBuffer());
+                lensFlareImage.view, lensPipeline.sampler(),
+                godRaysImage.view, godRaysPipeline.sampler(), exposure.stateBuffer());
         bloomPipeline.setImages(stillSource.view, exposure.image().view, bloomLevels);
         lensPipeline.setImages(stillSource.view, exposure.image().view, lensHotImage, lensFlareImage,
                 bloomLevels[0].view);
+        godRaysPipeline.setImages(stillSource.view, gDepth.view, exposure.image().view, godRaysImage);
         sharpenPipeline.setImages(displayImage.view, hdrBindingView(ctx, hdrDisplayImage),
                 displayComposeImage.view, hdrBindingView(ctx, hdrComposeImage));
         debugPresentPipeline.setImages(displayImage.view, gNormal.view, gAlbedo.view, gDepth.view,
@@ -2205,6 +2544,32 @@ public final class RtComposite {
             lensFlareImage = null;
         }
         lensDivisor = 0;
+    }
+
+    private void destroyGodRaysImage() {
+        if (godRaysImage != null) {
+            godRaysImage.destroy();
+            godRaysImage = null;
+        }
+        godRayDivisor = 0;
+    }
+
+    private void destroyGlareImages() {
+        for (RtImage level : glareLevels) {
+            if (level != null) {
+                level.destroy();
+            }
+        }
+        glareLevels = new RtImage[0];
+        if (glareScreenImage != null) {
+            glareScreenImage.destroy();
+            glareScreenImage = null;
+        }
+        if (glareComposedImage != null) {
+            glareComposedImage.destroy();
+            glareComposedImage = null;
+        }
+        glareDivisor = 0;
     }
 
     /**
@@ -2250,6 +2615,12 @@ public final class RtComposite {
         focusDepthWrite ^= 1;
         bindFocusDepthImages();
         mvCurProjView.set(frameProjection).mul(frameViewRotation);
+        long motionNowNano = System.nanoTime();
+        if (liveFrameLastNano != 0L) {
+            liveFrameIntervalSeconds = (float) Math.max(1.0 / 240.0,
+                    Math.min(0.5, (motionNowNano - liveFrameLastNano) * 1e-9));
+        }
+        liveFrameLastNano = motionNowNano;
         if (mvHasPrev) {
             mvPushMatrix.set(mvPrevProjView);
             mvCamDeltaX = (float) (camX - mvPrevCamX);
@@ -2381,9 +2752,20 @@ public final class RtComposite {
             // switch is on, so a switch changed in the settings screen takes effect on the next frame.
             float warp = timeWarp.update(level, level == null ? 0L : level.getDefaultClockTime(),
                     (float) waveClockStep);
-            waterWaveClock += waveClockStep
+            // Frame accumulation averages one instant, so every animated field the still run can see
+            // is held while the run owns the display chain: clouds (drift, shapes and the shared clock
+            // that also moves fog, aurora and the rain overlay), foliage sway, the water wave field and
+            // the storm wind that sets wave height/pace and the plants' throw. The hold starts with the
+            // run's warm-up, not just its first counted sample, so the wave temporal guide's previous
+            // phase is already the held one when sample one is traced. waveClockNanos keeps advancing
+            // above, so after the run the clocks resume from the next frame's real step rather than
+            // replaying the whole exposure. Live frames, burst capture and a motion photo's live
+            // reference frame do not hold a run, so they stay animated.
+            boolean holdAnimation = RtStillRender.INSTANCE.active();
+            double animationStep = holdAnimation ? 0.0 : waveClockStep;
+            waterWaveClock += animationStep
                     * (CausticaConfig.Rt.TimeWarp.WATER.value() ? warp : 1f);
-            cloudClockSeconds += waveClockStep
+            cloudClockSeconds += animationStep
                     * (CausticaConfig.Rt.TimeWarp.CLOUDS.value() ? warp : 1f);
             // The float clock clouds and fog animate on still has to wrap somewhere. The wrap is long
             // enough that a session cannot reach it.
@@ -2394,7 +2776,7 @@ public final class RtComposite {
             // drifted, and turning the azimuth re-aims the wind from here on.
             double cloudWindAzimuth = Math.toRadians(CausticaConfig.Rt.Sky.RAIN_STREAK_WIND_ANGLE.value());
             Float2 cloudWind = RtCloudField.samplingWind(cloudWindAzimuth);
-            double cloudDriftStep = waveClockStep
+            double cloudDriftStep = animationStep
                     * (CausticaConfig.Rt.TimeWarp.CLOUDS.value() ? warp : 1f);
             cloudDeckDriftX += cloudWind.x() * cloudDriftStep
                     * CausticaConfig.Rt.Volume.CLOUD_SPEED.value();
@@ -2415,8 +2797,10 @@ public final class RtComposite {
             float rainLevel = weatherPossible ? level.getRainLevel(partialTick) : 0f;
             float thunderLevel = weatherPossible ? level.getThunderLevel(partialTick) : 0f;
             float stormTarget = weatherPossible ? Math.clamp(rainLevel, 0f, 1f) : 0f;
+            // The storm wind is held with the other animated fields: it scales wave height and sway
+            // throw, so easing it inside an exposure would drift both mid-accumulation.
             float stormStep = 1f - (float) Math.exp(
-                    -Math.max(waveClockStep, 0.0) / STORM_WIND_FADE_SECONDS);
+                    -Math.max(animationStep, 0.0) / STORM_WIND_FADE_SECONDS);
             stormWind += (stormTarget - stormWind) * stormStep;
             // Wave-shape controls, read per frame: height and wavelength scale the spectrum in the
             // shader, clock rate scales the accumulated time above. All 1 is the authored look. A storm
@@ -2436,7 +2820,11 @@ public final class RtComposite {
                 previousWaterWaveClock *= rateScale;
             }
             lastWaterWaveRate = waveRate;
-            double priorWaveClock = waterWaveTimeValid ? previousWaterWaveClock : waterWaveClock;
+            // While held, the previous phase is the current one: a frozen surface has no temporal wave
+            // motion, and this stays true from the first held frame so no accumulated sample carries a
+            // stale previous-phase normal into the reflection history.
+            double priorWaveClock = holdAnimation || !waterWaveTimeValid
+                    ? waterWaveClock : previousWaterWaveClock;
             previousWaterWaveClock = waterWaveClock;
             waterWaveTimeValid = true;
             Float4 waterWave = new Float4(waveHeight, CausticaConfig.Rt.Composite.WATER_WAVE_SCALE.value(),
@@ -2461,7 +2849,7 @@ public final class RtComposite {
             // the instantaneous period, so the gust changes the pace without moving a single plant.
             float swayPeriod = CausticaConfig.Rt.Foliage.SWAY_PERIOD.value()
                     * (1f + STORM_SWAY_PERIOD_GAIN * stormWind);
-            double windStep = Math.max(waveClockStep, 0.0)
+            double windStep = Math.max(animationStep, 0.0)
                     * (CausticaConfig.Rt.TimeWarp.FOLIAGE.value() ? warp : 1f);
             foliageWindPhase += windStep * (Math.PI * 2.0) / Math.max(swayPeriod, 0.1);
             // 20*pi is the common period of the gust and the 0.7x ripple, so reducing the angle to it
@@ -2480,6 +2868,8 @@ public final class RtComposite {
             // resolved slot rides along with the uploadPending() call right below.
             BreakEntry[] breaking = breakingEntries(terrain);
             SkyPush sky = skyPush((float) waveClockStep);
+            updateGodRaySun(sky);
+            updateGlareSun(sky);
             // Volumetric flags. Fog follows the sky LUT's own sky-light gate: its ambient term is the
             // sky dome, which has no meaning where the sky does not light the world. The volume debug
             // views ask the primary raygen to fill the volume debug image this frame.
@@ -2518,7 +2908,7 @@ public final class RtComposite {
             boolean waterFogOn = CausticaConfig.Rt.Composite.WATER_FOG.value()
                     && CausticaConfig.Rt.Composite.WATER_FOG_DENSITY.value() > 0f;
             if (waterFogOn) {
-                flags |= WORLD_FLAG_WATER_FOG | WORLD_FLAG_VOLUME_SHADOW;
+                flags |= WORLD_FLAG_WATER_FOG;
             }
             Biome.Precipitation cameraPrecipitation = cameraPrecipitationType();
             boolean precipitatingAtCamera = cameraPrecipitation != Biome.Precipitation.NONE;
@@ -2772,11 +3162,11 @@ public final class RtComposite {
                     new Float4(cloudCameraX, cloudAbsoluteY, cloudCameraZ, rainLevel),
                     // x wind speed (the clock the deck's drift runs on), y rain response, z the
                     // cloud-shadow look switch (0 = shadows on, which is what the shader's own test
-                    // reads), w the step budget of the secondary rays that cross the deck.
+                    // reads), w unused.
                     new Float4(CausticaConfig.Rt.Volume.CLOUD_SPEED.value(),
                             CausticaConfig.Rt.Volume.CLOUD_RAIN.value(),
                             cloudShadowActive ? 0f : 1f,
-                            CausticaConfig.Rt.Volume.VOL_BOUNCE_STEPS.value()),
+                            0f),
                     // ---- Wind displacement of the two layers and the world anchors of their fields.
                     // A rebase moves the trace's origin; the anchors are what keep the sky's pattern
                     // where it was, and the flat grid phase is what slides its boxes with the wind.
@@ -2974,7 +3364,10 @@ public final class RtComposite {
                     rtxdiEnabled() ? rtxdiReservoirs.deviceAddress : 0L,
                     rtxdiEnabled() ? rtxdiNeighborOffsets.deviceAddress : 0L,
                     rtxdiEnabled() ? RTXDI_NEIGHBOR_OFFSET_COUNT - 1 : 0,
-                    CausticaConfig.Rt.Lights.RTXDI_SAMPLES.value()).write(pushConstants);
+                    CausticaConfig.Rt.Lights.RTXDI_SAMPLES.value(),
+                    CausticaConfig.Rt.Materials.SPECULAR_REFLECTION.value(),
+                    CausticaConfig.Rt.Materials.SPECULAR_GLOSS.value(),
+                    CausticaConfig.Rt.Materials.MIRROR_BOUNCE.value()).write(pushConstants);
             // Sky LUTs, from the same WorldPush slot the trace is about to read: the sky the LUT holds and
             // the sky the frame shades are built from one set of angles, not two. Recorded here (after the
             // push flush, before the trace) so the miss shader's very first fetch sees this frame's dome.
@@ -2993,9 +3386,12 @@ public final class RtComposite {
             // while every cloud function is stubbed; a shadow-only frame keeps the shadow field but
             // removes the visible layer; only a visible cloud frame pays the full records. The edge
             // fade compiles into every tier, so it never pushes a frame off the lean twins.
-            // While the march tier is off, each of those tiers is swapped for its no-march twin, so a
-            // frame that only ever evaluates the closed form does not carry the heterogeneous fog
-            // integrator's registers.
+            // The no-march twins compile out only itrpFogLayer (the patchy band's march) and keep the
+            // uniform height fog's single-sample closed form, so any frame whose patchy band is not
+            // marching uses them even while the height fog stays on. The volume debug image is the
+            // exception: it reads the band's integral directly, so debug frames keep the march tier.
+            boolean fogMarchOn = fogOn && CausticaConfig.Rt.Volume.FOG_LAYER.value() > 0f
+                    && (flags & WORLD_FLAG_VOLUME_DEBUG) == 0;
             int primaryRaygen;
             int indirectRaygen;
             // The probe grid only runs while Radiance Cache is on, and the ReSTIR reservoir code only
@@ -3021,7 +3417,7 @@ public final class RtComposite {
                     primaryRaygen = RAYGEN_PRIMARY_LEAN;
                     indirectRaygen = RAYGEN_INDIRECT_LEAN;
                 }
-            } else if (!fogOn) {
+            } else if (!fogMarchOn) {
                 // The visible layer is a sky-miss record, not a raygen integral, so it survives the
                 // no-march swap: a frame that still shows clouds needs a record whose miss draws them.
                 if (flatFast) {
@@ -3084,8 +3480,13 @@ public final class RtComposite {
                     // for the NEE-AT bake to run: the distributions would describe the frame before.
                     && !neeAtDirect(lightAliasesPresent)) {
                 if (!leanVolumePath) {
-                    fusedRaygen = flatFast ? RAYGEN_MONOLITHIC_FLAT_FAST
-                            : flatCloud ? RAYGEN_MONOLITHIC_FLAT : RAYGEN_MONOLITHIC;
+                    // No fused record compiles out itrpFogLayer: a frame without the patchy band's
+                    // march keeps fusedRaygen at -1 and runs the two-pass no-march pair so its raygen
+                    // sheds the march's registers.
+                    if (fogMarchOn) {
+                        fusedRaygen = flatFast ? RAYGEN_MONOLITHIC_FLAT_FAST
+                                : flatCloud ? RAYGEN_MONOLITHIC_FLAT : RAYGEN_MONOLITHIC;
+                    }
                 } else if (!probesOn && !risOn) {
                     fusedRaygen = RAYGEN_MONOLITHIC_LEAN_FAST;
                 } else if (!probesOn) {
@@ -3316,6 +3717,27 @@ public final class RtComposite {
             if (!stillSourceWritten) {
                 copyImage(cmd, stack, rrOutput, stillSource);
             }
+            // Live reference frame for a motion-blurred accumulated photo: world is not paused yet, so
+            // gMotion and prevViewProj still hold real camera/object velocities. Copy guides on this frame
+            // and pair them with the exact matrices and deltas that produced them. A failed capture must
+            // not leave an older shot's guides marked ready.
+            if (RtStillRender.INSTANCE.motionPhotoPending() && !RtStillRender.INSTANCE.active()) {
+                photoBlurGuidesReady = false;
+                if (photoMotionGuide != null && photoDepthGuide != null
+                        && gMotion != null && gDepth != null
+                        && photoMotionGuide.width == gMotion.width && photoMotionGuide.height == gMotion.height
+                        && photoDepthGuide.width == gDepth.width && photoDepthGuide.height == gDepth.height) {
+                    copyImage(cmd, stack, gMotion, photoMotionGuide);
+                    copyImage(cmd, stack, gDepth, photoDepthGuide);
+                    photoBlurCurViewProj.set(mvCurProjView);
+                    photoBlurPrevViewProj.set(mvPushMatrix);
+                    photoBlurCamDeltaX = mvCamDeltaX;
+                    photoBlurCamDeltaY = mvCamDeltaY;
+                    photoBlurCamDeltaZ = mvCamDeltaZ;
+                    photoBlurFrameInterval = Math.max(1e-4f, liveFrameIntervalSeconds);
+                    photoBlurGuidesReady = true;
+                }
+            }
 
             // Auto-exposure meters rrOutput (the post-RR, denoised/converged image), not the raw
             // pre-RR trace: RR has no notion of exposure (DLSS-RR Integration Guide 搂3.7 鈥?ignore
@@ -3372,6 +3794,101 @@ public final class RtComposite {
             }
             RtGpuTiming.mark(cmd, "lens");
 
+            // Screen-space god rays: one dispatch that gathers the exposed frame's over-bright sky
+            // toward the sun's projected position, writing the light the display mapper adds with the
+            // bloom and the flare. It only runs while the sun is up and on or just outside the frame;
+            // on any other frame the display mapper receives a zero strength and never reads the image.
+            boolean godRaysOn = CausticaConfig.Rt.GodRays.ENABLED.value()
+                    && CausticaConfig.Rt.GodRays.STRENGTH.value() > 0f
+                    && godRaySunStrength > 0f;
+            if (godRaysOn) {
+                VulkanCommandEncoder.memoryBarrier(cmd, stack); // exposed frame + guides visible to the gather
+                try (RtDebugLabels.Scope ignored = RtDebugLabels.scope(ctx, cmd, "god rays");
+                     RtFrameStats.Scope ignoredStats = RtFrameStats.FRAME.stage("frame.godRays")) {
+                    godRaysPipeline.dispatch(cmd, godRaysImage, new GodRaysPushData(
+                            new GodRaysPushData.Float2(godRaySunU, godRaySunV),
+                            new GodRaysPushData.Float2(renderW, renderH),
+                            godRaySunStrength,
+                            CausticaConfig.Rt.GodRays.DENSITY.value(),
+                            CausticaConfig.Rt.GodRays.DECAY.value(),
+                            CausticaConfig.Rt.GodRays.SAMPLES.value()));
+                }
+                VulkanCommandEncoder.memoryBarrier(cmd, stack); // rays image visible to the display mapper
+            }
+            RtGpuTiming.mark(cmd, "godRays");
+            float godRayStrength = godRaysOn ? CausticaConfig.Rt.GodRays.STRENGTH.value() : 0f;
+
+            // Shutter motion blur: averages the scene-linear source over the weighted shutter vector
+            // before tone mapping and before UI is composited. Still runs and debug views bypass it;
+            // when it is skipped the mapper already holds stillSource in its rtImage binding.
+            if (shouldMotionBlur() || blurPhotoMeanFrame) {
+                VulkanCommandEncoder.memoryBarrier(cmd, stack); // source and guides visible to the blur
+                boolean usePhotoGuides = blurPhotoMeanFrame && photoBlurGuidesReady
+                        && photoMotionGuide != null && photoDepthGuide != null;
+                motionBlurInvCurViewProj.set(usePhotoGuides ? photoBlurCurViewProj : mvCurProjView).invert();
+                motionBlurPipeline.setImages(motionBlurVelocity.view,
+                        usePhotoGuides ? photoMotionGuide.view : gMotion.view,
+                        usePhotoGuides ? photoDepthGuide.view : gDepth.view,
+                        motionBlurTile.view, motionBlurImage.view, stillSource.view);
+                float camBlurStrength = CausticaConfig.Rt.MotionBlur.CAMERA_STRENGTH.value();
+                float objBlurStrength = CausticaConfig.Rt.MotionBlur.OBJECT_STRENGTH.value();
+                float maxBlurPixels = CausticaConfig.Rt.MotionBlur.MAX_BLUR.value() * displayH;
+                Matrix4f blurPrevMatrix = usePhotoGuides ? photoBlurPrevViewProj : mvPushMatrix;
+                float blurDeltaX = usePhotoGuides ? photoBlurCamDeltaX : mvCamDeltaX;
+                float blurDeltaY = usePhotoGuides ? photoBlurCamDeltaY : mvCamDeltaY;
+                float blurDeltaZ = usePhotoGuides ? photoBlurCamDeltaZ : mvCamDeltaZ;
+                if (blurPhotoMeanFrame) {
+                    // The mean is already clean (N samples, no world drift) and was traced with the camera
+                    // held still at the reference pose. Camera travel measured between two live frames
+                    // (mouse look, lens-shake roll settling while the shutter is pressed) is not motion of
+                    // this exposure and must not smear it: only the object-relative velocity field blurs,
+                    // integrated over the camera's shutter time (never weaker than the screen's setting).
+                    camBlurStrength = 0.0f;
+                    float shutterFraction = RtStillRender.INSTANCE.photoBlurShutterSeconds()
+                            / Math.max(photoBlurFrameInterval, 1e-4f);
+                    objBlurStrength = Math.max(objBlurStrength, shutterFraction);
+                    float referenceStrength = CausticaConfig.Rt.MotionBlur.OBJECT_STRENGTH.value();
+                    float capScale = referenceStrength > 1e-4f ? Math.max(1.0f, shutterFraction / referenceStrength) : 1.0f;
+                    maxBlurPixels = Math.min(0.35f * displayH, maxBlurPixels * capScale);
+                    CausticaMod.LOGGER.info("Photo mean motion blur: cameraStrength=0, objectStrength={}, shutter={} s, frameInterval={} s",
+                            objBlurStrength, RtStillRender.INSTANCE.photoBlurShutterSeconds(), photoBlurFrameInterval);
+                } else if (livePhotoSink != null) {
+                    // Never weaker than the motion blur on screen, and longer for slower shutters: the
+                    // configured strength covers part of one frame interval, while shutter / interval
+                    // is the fraction of one frame's displacement a real shutter of T seconds integrates.
+                    float shutterFraction = livePhotoShutter / Math.max(liveFrameIntervalSeconds, 1e-4f);
+                    camBlurStrength = Math.max(camBlurStrength, shutterFraction);
+                    objBlurStrength = Math.max(objBlurStrength, shutterFraction);
+                    float referenceStrength = Math.max(CausticaConfig.Rt.MotionBlur.CAMERA_STRENGTH.value(),
+                            CausticaConfig.Rt.MotionBlur.OBJECT_STRENGTH.value());
+                    float capScale = referenceStrength > 1e-4f ? Math.max(1.0f, shutterFraction / referenceStrength) : 1.0f;
+                    maxBlurPixels = Math.min(0.35f * displayH, maxBlurPixels * capScale);
+                }
+                try (RtDebugLabels.Scope ignored = RtDebugLabels.scope(ctx, cmd, "motion blur")) {
+                    motionBlurPipeline.dispatch(cmd, displayW, displayH, renderW, renderH,
+                            camBlurStrength, objBlurStrength, maxBlurPixels,
+                            CausticaConfig.Rt.MotionBlur.SAMPLES.value(),
+                            motionBlurInvCurViewProj, blurPrevMatrix,
+                            blurDeltaX, blurDeltaY, blurDeltaZ);
+                }
+            }
+            RtGpuTiming.mark(cmd, "motionBlur");
+
+            // Glare: runs after motion blur so it gathers from the exact image the display mapper
+            // will read, and writes its own composite target before display mapping.
+            if (glareActive && glarePipeline != null && glareComposedImage != null) {
+                RtImage glareInput = (shouldMotionBlur() || blurPhotoMeanFrame) ? motionBlurImage : stillSource;
+                VulkanCommandEncoder.memoryBarrier(cmd, stack); // source + exposure + depth visible to glare
+                try (RtDebugLabels.Scope ignored = RtDebugLabels.scope(ctx, cmd, "glare");
+                     RtFrameStats.Scope ignoredStats = RtFrameStats.FRAME.stage("frame.glare")) {
+                    glarePipeline.setImages(glareInput.view, exposure.image().view, gDepth.view,
+                            glareLevels, glareScreenImage, glareInput, glareComposedImage);
+                    glarePipeline.dispatch(cmd, glareLevels, glareScreenImage, glareComposedImage,
+                            glareScreenPushData(), glareCompositePushData());
+                }
+            }
+            RtGpuTiming.mark(cmd, "glare");
+
             // Rain on the camera. The lens wets at the weather's own rate and dries in three
             // seconds once the rain has left it -- including wherever rain streaks are not drawn at
             // all, so stepping under a roof or through a portal still lets the drops run dry.
@@ -3419,6 +3936,7 @@ public final class RtComposite {
                         // The flare pass has already applied the per-artifact gains, so this is the fetch gate:
                         // 0 is how a disabled chain keeps the display pass off its unwritten image.
                         lensEnabled ? 1.0f : 0.0f,
+                        godRayStrength,
                         CausticaConfig.Rt.Tonemap.ADVANCED_GRADING.value(),
                         CausticaConfig.Rt.Tonemap.AGX_GAIN.value(),
                         CausticaConfig.Rt.Tonemap.AGX_SATURATION.value(),
@@ -3512,6 +4030,7 @@ public final class RtComposite {
             // this is the picture the file gets, and the one the copy below puts on screen.
             RtStillRender.INSTANCE.record(ctx, cmd, displayImage);
             VulkanCommandEncoder.memoryBarrier(cmd, stack);
+            recordLivePhotoCopy(ctx, cmd, stack);
 
             try (RtDebugLabels.Scope ignored = RtDebugLabels.scope(ctx, cmd, "copy composite to main target");
                  RtFrameStats.Scope ignoredStats = RtFrameStats.FRAME.stage("frame.copyOutput")) {
@@ -3531,6 +4050,10 @@ public final class RtComposite {
         RtEntities.INSTANCE.markGraphicsUse(frameEntities, graphicsUse);
         terrain.markFoliageSwayUse(ctx, graphicsUse);
         exposure.markStateReadbackUse(graphicsUse);
+        if (livePhotoCopyArmed && !livePhotoTokenArmed) {
+            livePhotoUse.mark(graphicsUse);
+            livePhotoTokenArmed = true;
+        }
         if (focusProbe != null) {
             focusProbe.markReadbackUse(graphicsUse);
         }
@@ -3859,9 +4382,148 @@ public final class RtComposite {
     }
 
     /** The shader's smoothstep for an unclamped argument, used where a host-side curve mirrors one. */
+    /**
+     * Projected sun position and host gate for the glare chain. Independent of god rays' own switch,
+     * so turning god rays off never removes solar starburst, ghosts or lens veil.
+     */
+    private void updateGlareSun(SkyPush sky) {
+        glareSunStrength = 0f;
+        RtLookPackage.Sky look = LOOK.sky();
+        boolean square = CausticaConfig.Rt.Sky.VANILLA_SUN.value();
+        float halfAngleDeg = square ? look.sunDiscHalfAngleDegrees() : look.sunAngularRadiusDegrees();
+        glareSunHalfTan = (float) Math.tan(Math.toRadians(halfAngleDeg));
+        glareSunSquare = square ? 1 : 0;
+        if (!CausticaConfig.Rt.Glare.ENABLED.value()) {
+            return;
+        }
+        if (sky.skyEnvironment().x() <= 0f) {
+            return;
+        }
+        float sunAngle = sky.celestial().x();
+        float noonTilt = sky.look1().x();
+        float peak = (float) Math.cos(sunAngle);
+        float dirX = (float) -Math.sin(sunAngle);
+        float dirY = (float) (Math.cos(noonTilt) * peak);
+        float dirZ = (float) (Math.sin(noonTilt) * peak);
+        godRayProjView.set(frameProjection).mul(frameViewRotation);
+        godRaySunClip.set(dirX, dirY, dirZ, 0f);
+        godRayProjView.transform(godRaySunClip);
+        if (godRaySunClip.w <= 1.0e-6f) {
+            return;
+        }
+        glareSunU = 0.5f + 0.5f * godRaySunClip.x / godRaySunClip.w;
+        glareSunV = 0.5f + 0.5f * godRaySunClip.y / godRaySunClip.w;
+        float edge = Math.min(Math.min(glareSunU, 1f - glareSunU),
+                Math.min(glareSunV, 1f - glareSunV));
+        float edgeFade = smoothStep((edge + GLARE_EDGE_MARGIN) / (GLARE_EDGE_MARGIN + GLARE_EDGE_FULL));
+        float elevationFade = smoothStep((dirY + GLARE_ELEVATION_FADE) / (2f * GLARE_ELEVATION_FADE));
+        glareSunStrength = edgeFade * elevationFade;
+    }
+
+    private GlareScreenPushData glareScreenPushData() {
+        float master = CausticaConfig.Rt.Glare.STRENGTH.value();
+        float screenScale = master * CausticaConfig.Rt.Glare.SCREEN_FLARE.value();
+        float tanHalfFovY = 1.0f / Math.max(Math.abs(frameProjection.m11()), 1.0e-4f);
+        return new GlareScreenPushData(
+                new GlareScreenPushData.Float2(glareSunU, glareSunV),
+                glareSunStrength,
+                CausticaConfig.Rt.Glare.STARBURST.value() * screenScale,
+                CausticaConfig.Rt.Glare.GHOSTS.value() * screenScale,
+                CausticaConfig.Rt.Glare.STREAK.value() * screenScale,
+                CausticaConfig.Rt.Glare.STAR_LENGTH.value(),
+                CausticaConfig.Rt.Glare.BLADES.value(),
+                CausticaConfig.Rt.Glare.COATING.value(),
+                glareSunSquare,
+                glareSunHalfTan,
+                (float) Math.toRadians(CausticaConfig.Rt.DepthOfField.BLADE_ROTATION.value()),
+                tanHalfFovY);
+    }
+
+    private GlareCompositePushData glareCompositePushData() {
+        float tanHalfFovY = 1.0f / Math.max(Math.abs(frameProjection.m11()), 1.0e-4f);
+        float focalMm = 12.0f / tanHalfFovY; // 24 mm full-frame vertical height -> 12 mm half-height
+        float apertureRadiusMeters = CausticaConfig.Rt.DepthOfField.APERTURE.value();
+        float fNumber = 2.8f;
+        if (CausticaConfig.Rt.DepthOfField.MODE.value() != 0 && apertureRadiusMeters > 1.0e-4f) {
+            fNumber = Math.clamp(focalMm / (2.0f * apertureRadiusMeters * 1000.0f), 1.2f, 22.0f);
+        }
+        RtLookPackage.Sky look = LOOK.sky();
+        float halfAngleRad = (float) Math.toRadians(glareSunSquare != 0
+                ? look.sunDiscHalfAngleDegrees() : look.sunAngularRadiusDegrees());
+        float sunOmega = (float) (2.0 * Math.PI * (1.0 - Math.cos(halfAngleRad)));
+        return new GlareCompositePushData(
+                new GlareCompositePushData.Float2(glareSunU, glareSunV),
+                // Reversed-Z depth decode: z_ndc = m32 / d - m22 -> d = m32 / (z_ndc + m22).
+                new GlareCompositePushData.Float2(frameProjection.m22(), frameProjection.m32()),
+                glareSunStrength,
+                glareSunHalfTan,
+                glareSunSquare,
+                CausticaConfig.Rt.Glare.BLADES.value(),
+                CausticaConfig.Rt.Glare.STRENGTH.value(),
+                CausticaConfig.Rt.Glare.BLOOM.value(),
+                CausticaConfig.Rt.Glare.BLOOM_SPREAD.value(),
+                CausticaConfig.Rt.Glare.SOFT_FOCUS.value(),
+                CausticaConfig.Rt.Glare.BLOOM_FOG.value(),
+                CausticaConfig.Rt.Glare.VEILING_GLARE.value(),
+                CausticaConfig.Rt.Glare.POINT_SPREAD.value(),
+                CausticaConfig.Rt.Glare.HALATION.value(),
+                CausticaConfig.Rt.Glare.STARBURST.value(),
+                CausticaConfig.Rt.Glare.GHOSTS.value(),
+                CausticaConfig.Rt.Glare.STREAK.value(),
+                CausticaConfig.Rt.Glare.COATING.value(),
+                CausticaConfig.Rt.Glare.STAR_LENGTH.value(),
+                tanHalfFovY,
+                (float) Math.toRadians(CausticaConfig.Rt.DepthOfField.BLADE_ROTATION.value()),
+                sunOmega,
+                fNumber);
+    }
+
     private static float smoothStep(float t) {
         t = Math.clamp(t, 0.0f, 1.0f);
         return t * t * (3f - 2f * t);
+    }
+
+    /**
+     * This frame's god rays target: the sun's projected display position and the host visibility gate.
+     *
+     * <p>The direction is rebuilt from the same two sky lanes the shaders use
+     * ({@code celestialDirection}), so the gather aims at exactly the body the sky draws. The gate is
+     * zero behind the eye, below the horizon, in a dimension without sky light, and once the target has
+     * left the frame by more than {@link #GOD_RAY_EDGE_MARGIN}; between that margin and
+     * {@link #GOD_RAY_EDGE_FULL} inside the frame it fades, so the pass cannot pop on at the border.
+     */
+    private void updateGodRaySun(SkyPush sky) {
+        godRaySunStrength = 0f;
+        if (!CausticaConfig.Rt.GodRays.ENABLED.value()) {
+            return;
+        }
+        // The same gate the fog and the sky LUT use: no sky light, no sun to scatter.
+        if (sky.skyEnvironment().x() <= 0f) {
+            return;
+        }
+        float sunAngle = sky.celestial().x();
+        float noonTilt = sky.look1().x();
+        float peak = (float) Math.cos(sunAngle);
+        float dirX = (float) -Math.sin(sunAngle);
+        float dirY = (float) (Math.cos(noonTilt) * peak);
+        float dirZ = (float) (Math.sin(noonTilt) * peak);
+        // World -> clip for a direction (w = 0); the same product the raygen inverts, so the UV below
+        // is in the display image's own convention including the projection's Y flip.
+        godRayProjView.set(frameProjection).mul(frameViewRotation);
+        godRaySunClip.set(dirX, dirY, dirZ, 0f);
+        godRayProjView.transform(godRaySunClip);
+        if (godRaySunClip.w <= 1.0e-6f) {
+            return; // the sun is behind the eye
+        }
+        godRaySunU = 0.5f + 0.5f * godRaySunClip.x / godRaySunClip.w;
+        godRaySunV = 0.5f + 0.5f * godRaySunClip.y / godRaySunClip.w;
+        float edge = Math.min(Math.min(godRaySunU, 1f - godRaySunU),
+                Math.min(godRaySunV, 1f - godRaySunV));
+        float edgeFade = smoothStep((edge + GOD_RAY_EDGE_MARGIN)
+                / (GOD_RAY_EDGE_MARGIN + GOD_RAY_EDGE_FULL));
+        float elevationFade = smoothStep(
+                (dirY + GOD_RAY_ELEVATION_FADE) / (2f * GOD_RAY_ELEVATION_FADE));
+        godRaySunStrength = edgeFade * elevationFade;
     }
 
     /**
@@ -3970,6 +4632,15 @@ public final class RtComposite {
         if (RtDlssRr.enabled()) {
             RtDlssRr.INSTANCE.destroy();
         }
+        livePhotoSink = null;
+        livePhotoCopyArmed = false;
+        livePhotoTokenArmed = false;
+        blurPhotoMeanFrame = false;
+        photoBlurGuidesReady = false;
+        if (livePhotoBuffer != null) {
+            livePhotoBuffer.destroy();
+            livePhotoBuffer = null;
+        }
         if (displayImage != null) {
             displayImage.destroy();
             displayImage = null;
@@ -3993,6 +4664,8 @@ public final class RtComposite {
         renderSizeHdrEnabled = false;
         destroyBloomLevels();
         destroyLensImages();
+        destroyGodRaysImage();
+        destroyGlareImages();
         if (fgHudlessImage != null) {
             fgHudlessImage.destroy();
             fgHudlessImage = null;
@@ -4056,6 +4729,14 @@ public final class RtComposite {
         if (lensPipeline != null) {
             lensPipeline.destroy();
             lensPipeline = null;
+        }
+        if (godRaysPipeline != null) {
+            godRaysPipeline.destroy();
+            godRaysPipeline = null;
+        }
+        if (motionBlurPipeline != null) {
+            motionBlurPipeline.destroy();
+            motionBlurPipeline = null;
         }
         if (rainPipeline != null) {
             rainPipeline.destroy();

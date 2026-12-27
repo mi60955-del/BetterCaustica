@@ -482,11 +482,13 @@ void main(inout Payload payload) {
 #ifndef CAUSTICA_NO_VISIBLE_CLOUD_PATH
         // The visible cloud layer composites over everything above — atmosphere, stars and the
         // sun/moon discs — so a thick cloud occludes the disc by exactly its own alpha instead of the
-        // disc showing through. End-sky dimensions keep their dome untouched.
+        // disc showing through. End-sky dimensions keep their dome untouched. Only the camera segment
+        // carries PAYLOAD_SKY_CLOUDS: guide traces and non-primary paths skip the layer entirely so
+        // they never march the deck, and their sky is the bare atmosphere.
         uint cloudMode = itrpCloudMode(worldPush);
-        // A guide-only trace discards the sky it computed, so the layer would be marched for nothing.
         if (!endSky && cloudMode != WORLD_CLOUD_MODE_OFF
-                && (payload.flags & PAYLOAD_GUIDE_STABLE) == 0u) {
+                && (payload.flags & PAYLOAD_GUIDE_STABLE) == 0u
+                && (payload.flags & PAYLOAD_SKY_CLOUDS) != 0u) {
             CelestialLight cloudLight = dominantCelestialLight(state, transmittanceLut);
             float3 camera = itrpAirSpace(worldPush, WorldRayOrigin());
             VolumeParams vp = itrpVolumeParams(worldPush);
@@ -518,19 +520,16 @@ void main(inout Payload payload) {
                 // sky the player sees is still glowing.
                 float3 ambientLow = skyIrradiance(skyIrradianceLut, float3(0.0, -1.0, 0.0)) * INV_PI / scale;
                 float3 ambientHigh = skyIrradiance(skyIrradianceLut, float3(0.0, 1.0, 0.0)) * INV_PI / scale;
-                // The detailed march (full light march, fine erosion) is drawn on the rays that can
-                // also see a celestial disc: the camera ray and specular bounces. A diffuse
-                // continuation is about to be averaged by the reconstruct anyway, and it is the bulk
-                // of the misses.
-                bool cameraRay = (payload.flags & PAYLOAD_SHOW_CELESTIAL) != 0u;
-                // The deck is lit in reference units and mapped to scene radiance by the unit bridge.
+                // Only the camera segment reaches this branch, so the deck always integrates at camera
+                // quality: full light march and fine erosion, lit in reference units and mapped to
+                // scene radiance by the unit bridge.
                 float nightAmplitude = sunDir.y < 0.0 ? 0.002 : 1.0;
                 float3 beam = itrpCloudBeam(cloudLight.dir, 1.0, nightAmplitude);
                 float3 cloudRadiance;
                 float cloudTransmittance;
                 float rawTransmittance;
                 color = itrpVolumeClouds(color, dir, cloudLight.dir, beam, ambientLow, ambientHigh,
-                        camera, cameraRay, vp, scale, cloudRadiance, cloudTransmittance,
+                        camera, vp, scale, cloudRadiance, cloudTransmittance,
                         rawTransmittance);
             }
 #endif

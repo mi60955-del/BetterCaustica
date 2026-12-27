@@ -1,0 +1,20 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "dev.comfyfluffy.caustica.photo.mixin",
+  "plugin": "dev.comfyfluffy.caustica.photo.mixin.CameraMixinPlugin",
+  "compatibilityLevel": "JAVA_25",
+  "client": [
+    "Z8HandsMixin",
+    "Z8CameraFov",
+    "Z8CameraRollMixin",
+    "Z8HudHandsMixin",
+    "Z8PhotoCullingMixin",
+    "DroppedCameraLightMixin",
+    "DroppedCameraStateMixin",
+    "FramedCameraMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

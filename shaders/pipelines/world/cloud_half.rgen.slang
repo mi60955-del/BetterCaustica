@@ -51,6 +51,6 @@ void main() {
     // exactly the pair the miss composites with: background * transmittance + radiance. A ray that
     // never meets the deck returns before either is touched, so it writes the transparent identity.
     itrpVolumeClouds(float3(0.0, 0.0, 0.0), dir, cloudLight.dir, beam, ambientLow, ambientHigh,
-            camera, true, vp, scale, radiance, transmittance, rawTransmittance);
+            camera, vp, scale, radiance, transmittance, rawTransmittance);
     cloudHalf[dispatchIndex] = float4(clamp(radiance, float3(0.0, 0.0, 0.0), float3(HALF_MAX)), transmittance);
 }

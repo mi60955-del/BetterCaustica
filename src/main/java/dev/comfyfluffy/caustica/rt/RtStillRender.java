@@ -128,6 +128,27 @@ public final class RtStillRender {
     /** Zero means "no frame counted yet", which is what makes the first frame a store instead of an add. */
     private long poseKey;
 
+    /**
+     * Receives a run's finished display frame as linear light: rgb triples, three per texel, rows
+     * top-down, sRGB-decoded from the captured display output after exposure and grading.
+     *
+     * <p>This is the channel the photography module reads. It matches the framebuffer the camera's
+     * viewfinder and gathered paths expose against, so the sensor's ISO and shutter see the same scene
+     * the preview shows instead of an uncalibrated physical radiance.
+     */
+    public interface LinearSink {
+        void accept(float[] rgb, int width, int height, int samples);
+    }
+
+    private LinearSink photoSink;
+    private int photoSamples;
+    /** True when this camera still run blurs the finished mean with a captured motion guide. */
+    private boolean photoMotionBlur;
+    private float photoMotionBlurShutter = 1.0f / 30.0f;
+    /** Armed camera request waiting for one unpaused live frame's motion vectors before start(). */
+    private PendingMotionPhoto pendingMotionPhoto;
+    private record PendingMotionPhoto(int samples, float shutterSeconds, LinearSink sink) {}
+
     private RtStillRender() {
     }
 
@@ -136,6 +157,11 @@ public final class RtStillRender {
      * summed instead of dropping it, which is also the only way an unbounded run ends.
      */
     public void toggle() {
+        if (photoSink != null) {
+            // The camera owns the run: the hotkey has nothing to toggle, and finishing early would hand the
+            // camera a partial exposure it never asked to shorten.
+            return;
+        }
         if (accumulating || resolvePending || waitingForResolution || cooldownUntilNanos != 0L) {
             finish();
             return;
@@ -151,6 +177,101 @@ public final class RtStillRender {
         // Only while samples are actually being counted: the warm-up exists to let the exposure settle,
         // and metering a jittered frame there would latch a different exposure than the live view has.
         return accumulating ? STILL_JITTER_PHASES : 0;
+    }
+
+    /**
+     * Starts a run whose mean is delivered to a camera instead of being written to a PNG.
+     *
+     * <p>It differs from the hotkey's run in the two ways a photograph needs: the sample count comes from
+     * the caller (the shutter decides it, not the config's preset) and the window is never resized, because
+     * a photograph must not change how the player's desktop is driven mid-exposure. Everything else — the
+     * exposure hold, the pose restart, the denoiser and the measured noise — is the same run.
+     */
+    public boolean startPhoto(int sampleCount, LinearSink sink) {
+        if (sink == null || sampleCount <= 0 || active() || pendingMotionPhoto != null) {
+            return false;
+        }
+        photoMotionBlur = false;
+        photoSink = sink;
+        photoSamples = sampleCount;
+        start();
+        if (!active()) {
+            photoSink = null;
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * Starts a multi-sample camera still run that also carries motion blur. Multi-sample accumulation and
+     * motion blur are not mutually exclusive: frame 0 is still a live unpaused frame, whose motion guide
+     * and camera matrices are copied by the renderer; right after that frame is submitted the ordinary
+     * still run starts with the world held still (so N samples average the same instant without drift or
+     * pose resets), and the motion blur pass blurs the clean accumulated mean along those live velocities.
+     */
+    public boolean startPhotoMotion(int sampleCount, float shutterSeconds, LinearSink sink) {
+        if (sink == null || sampleCount <= 0 || active() || pendingMotionPhoto != null
+                || RtComposite.INSTANCE.hasFailed()) {
+            return false;
+        }
+        pendingMotionPhoto = new PendingMotionPhoto(sampleCount, Math.max(0.00005f, shutterSeconds), sink);
+        return true;
+    }
+
+    /** True only during the live reference frame before the motion-blur still run starts. */
+    public boolean motionPhotoPending() {
+        return pendingMotionPhoto != null;
+    }
+
+    /** Called from the renderer's endFrame: starts the still run once the reference frame is on its way. */
+    public void beginPendingMotionPhoto() {
+        PendingMotionPhoto pending = pendingMotionPhoto;
+        if (pending == null) {
+            return;
+        }
+        pendingMotionPhoto = null;
+        photoMotionBlurShutter = pending.shutterSeconds();
+        photoMotionBlur = true;
+        if (pendingMotionPhoto != null || active() || pending.sink() == null) {
+            photoMotionBlur = false;
+            return;
+        }
+        photoSink = pending.sink();
+        photoSamples = pending.samples();
+        start();
+        if (!active()) {
+            photoSink = null;
+            photoMotionBlur = false;
+        }
+    }
+
+    public float photoBlurShutterSeconds() {
+        return photoMotionBlurShutter;
+    }
+
+    /**
+     * Pure predicate for whether this frame's display chain should map motion-blurred mean instead of the
+     * bare mean. Evaluated once per render() before previewSource mutates samples/finishing; both branches
+     * of {@code (finishing || samples + 1 >= target)} agree across that boundary.
+     */
+    public boolean photoBlurMeanRequested() {
+        return photoSink != null && photoMotionBlur && accumulating
+                && (finishing || (!infinite && samples + 1 >= target));
+    }
+
+    /** Whether a run is the photography module's, so the hotkey's own progress and save path stay off it. */
+    public boolean photoRun() {
+        return photoSink != null;
+    }
+
+    /** Samples the current run has counted, for a camera's exposure progress. */
+    public int sampleCount() {
+        return samples;
+    }
+
+    /** The sample count the current run is aiming for, or zero for an unbounded run. */
+    public int sampleTarget() {
+        return infinite ? 0 : target;
     }
 
     /**
@@ -260,14 +381,14 @@ public final class RtStillRender {
             return true;
         }
         if (infinite) {
-            if (samples % INFINITE_PROGRESS_STEP == 0) {
+            if (photoSink == null && samples % INFINITE_PROGRESS_STEP == 0) {
                 overlay(Component.translatable("caustica.hotkey.still.progress.infinite",
                         Component.literal(Integer.toString(samples))));
             }
             return true;
         }
         int step = samples * PROGRESS_STEPS / target;
-        if (step > reportedStep) {
+        if (photoSink == null && step > reportedStep) {
             reportedStep = step;
             overlay(Component.translatable("caustica.hotkey.still.progress",
                     Component.literal(Integer.toString(samples)), Component.literal(Integer.toString(target))));
@@ -364,8 +485,10 @@ public final class RtStillRender {
         finishing = false;
         accumulating = false;
         resolvePending = true;
-        overlay(Component.translatable("caustica.hotkey.still.saving",
-                Component.literal(Integer.toString(samples))));
+        if (photoSink == null) {
+            overlay(Component.translatable("caustica.hotkey.still.saving",
+                    Component.literal(Integer.toString(samples))));
+        }
     }
 
     /**
@@ -391,6 +514,7 @@ public final class RtStillRender {
 
     /** Drop a run that cannot continue, e.g. a render-state invalidation that rebuilt the world. */
     public void cancel(String reason) {
+        pendingMotionPhoto = null;
         if (accumulating || resolvePending || waitingForResolution || cooldownUntilNanos != 0L
                 || resolutionSwitched) {
             abort(RtContext.currentOrNull(), reason);
@@ -404,6 +528,9 @@ public final class RtStillRender {
         resolvePending = false;
         waitingForResolution = false;
         cooldownUntilNanos = 0L;
+        pendingMotionPhoto = null;
+        photoMotionBlur = false;
+        photoSink = null;
         releaseImages();
         RtComposite.INSTANCE.exposure().setHold(false);
         if (pipeline != null) {
@@ -423,12 +550,12 @@ public final class RtStillRender {
             overlay(Component.translatable("caustica.hotkey.still.unavailable"));
             return;
         }
-        infinite = CausticaConfig.Rt.Still.INFINITE.value();
+        infinite = photoSink == null && CausticaConfig.Rt.Still.INFINITE.value();
         // Latched for the whole run: the two estimators write different things into the same accumulator and
         // the filter is told which one to expect, so a run that switched halfway would produce a mean of two
         // different quantities.
         legacyAccumulation = CausticaConfig.Rt.Still.LEGACY_ACCUMULATION.value();
-        boolean switchResolution = CausticaConfig.Rt.Still.RESOLUTION_SWITCH.value();
+        boolean switchResolution = photoSink == null && CausticaConfig.Rt.Still.RESOLUTION_SWITCH.value();
         int width = CausticaConfig.Rt.Still.WIDTH.value();
         int height = CausticaConfig.Rt.Still.HEIGHT.value();
         if (switchResolution) {
@@ -504,7 +631,8 @@ public final class RtStillRender {
             restoreResolution();
             return;
         }
-        target = infinite ? Integer.MAX_VALUE : Math.max(1, CausticaConfig.Rt.Still.SAMPLES.value());
+        target = infinite ? Integer.MAX_VALUE
+                : Math.max(1, photoSink != null ? photoSamples : CausticaConfig.Rt.Still.SAMPLES.value());
         // Drained before the new images' init barriers: a run starts between frames, and its first source
         // frame is the next frame's, so this is the only moment nothing can be in flight.
         ctx.waitIdle();
@@ -601,6 +729,10 @@ public final class RtStillRender {
 
     private void resolveAndSave(RtContext ctx) {
         resolvePending = false;
+        if (photoSink != null) {
+            resolvePhoto(ctx);
+            return;
+        }
         int width = resolved.width;
         int height = resolved.height;
         long bytes = Math.multiplyExact(Math.multiplyExact((long) width, height), (long) BYTES_PER_TEXEL);
@@ -649,6 +781,88 @@ public final class RtStillRender {
         });
     }
 
+    /**
+     * Hands the run's finished display frame to the camera that asked for it.
+     *
+     * <p>A photograph has to show what the camera screen shows, so what is delivered is the frame the
+     * display chain just mapped: the run's mean after the held exposure and grading, exactly like the
+     * framebuffer the viewfinder preview and the gathered camera paths read. The raw pre-exposure
+     * accumulator is left to the hotkey's scene-linear still PNG; measuring the camera against the
+     * ungraded physical radiance instead put the photo an arbitrary number of stops off the preview
+     * and inverted day against night. The frame is sRGB-encoded RGBA8, so it is decoded to linear
+     * light here, in PNG row order (the capture blit already flipped the rows).
+     */
+    private void resolvePhoto(RtContext ctx) {
+        LinearSink sink = photoSink;
+        photoSink = null;
+        photoMotionBlur = false;
+        int width = resolved.width;
+        int height = resolved.height;
+        int taken = Math.max(1, samples);
+        long bytes = Math.multiplyExact(Math.multiplyExact((long) width, height), (long) BYTES_PER_TEXEL);
+        // The capture blit went out with its frame's submission, so this is where it lands.
+        ctx.waitIdle();
+        RtBuffer readback = ctx.createReadbackBuffer(bytes, "still photo readback");
+        float[] rgb = new float[3 * width * height];
+        try {
+            ctx.submitSync(cmd -> recordReadback(ctx, cmd, readback, width, height));
+            readback.invalidate();
+            var pixels = MemoryUtil.memByteBuffer(readback.mapped, Math.toIntExact(bytes));
+            for (int index = 0; index < width * height; index++) {
+                int from = index * 4;
+                int to = index * 3;
+                rgb[to] = srgbToLinear(pixels.get(from) & 0xFF);
+                rgb[to + 1] = srgbToLinear(pixels.get(from + 1) & 0xFF);
+                rgb[to + 2] = srgbToLinear(pixels.get(from + 2) & 0xFF);
+            }
+        } catch (Throwable t) {
+            readback.destroy();
+            abort(ctx, "the photograph could not be read back: " + t);
+            return;
+        }
+        readback.destroy();
+        releaseImages();
+        RtComposite.INSTANCE.exposure().setHold(false);
+        restoreResolution();
+        CausticaMod.LOGGER.info("Resolving accumulated still render of {} samples at {}x{} for the camera",
+                taken, width, height);
+        if (sink != null) {
+            // The camera's own work is off this thread in practice, but a consumer that throws must not take
+            // the frame loop down with it: the run has already ended and released its images.
+            try {
+                sink.accept(rgb, width, height, taken);
+            } catch (Throwable t) {
+                CausticaMod.LOGGER.error("The camera could not take the resolved still render", t);
+            }
+        }
+    }
+
+    private static float srgbToLinear(int code) {
+        double value = code / 255.0;
+        return (float) (value <= 0.04045 ? value / 12.92 : Math.pow((value + 0.055) / 1.055, 2.4));
+    }
+
+    private void recordLinearReadback(RtContext ctx, VkCommandBuffer cmd, RtBuffer readback, int width, int height) {
+        try (MemoryStack stack = MemoryStack.stackPush();
+             RtDebugLabels.Scope ignored = RtDebugLabels.scope(ctx, cmd, "still photo readback")) {
+            transition(ctx, cmd, stack, hdrAccumulator.image, VK10.VK_ACCESS_SHADER_WRITE_BIT,
+                    VK10.VK_ACCESS_TRANSFER_READ_BIT, VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    VK10.VK_PIPELINE_STAGE_TRANSFER_BIT);
+
+            VkBufferImageCopy.Buffer copy = VkBufferImageCopy.calloc(1, stack);
+            copy.get(0).imageSubresource().aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT).layerCount(1);
+            copy.get(0).imageExtent().set(width, height, 1);
+            VK10.vkCmdCopyImageToBuffer(cmd, hdrAccumulator.image, VK10.VK_IMAGE_LAYOUT_GENERAL,
+                    readback.handle, copy);
+
+            VkMemoryBarrier.Buffer toHost = VkMemoryBarrier.calloc(1, stack);
+            toHost.get(0).sType$Default().srcAccessMask(VK10.VK_ACCESS_TRANSFER_WRITE_BIT)
+                    .dstAccessMask(VK10.VK_ACCESS_HOST_READ_BIT);
+            VK10.vkCmdPipelineBarrier(cmd, VK10.VK_PIPELINE_STAGE_TRANSFER_BIT, VK10.VK_PIPELINE_STAGE_HOST_BIT,
+                    0, toHost, null, null);
+        }
+    }
+
     private void recordReadback(RtContext ctx, VkCommandBuffer cmd, RtBuffer readback, int width, int height) {
         try (MemoryStack stack = MemoryStack.stackPush();
              RtDebugLabels.Scope ignored = RtDebugLabels.scope(ctx, cmd, "still render readback")) {
@@ -695,6 +909,8 @@ public final class RtStillRender {
         resolvePending = false;
         waitingForResolution = false;
         cooldownUntilNanos = 0L;
+        photoMotionBlur = false;
+        photoSink = null;
         if (!active && !resolutionSwitched) {
             return;
         }

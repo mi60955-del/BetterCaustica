@@ -86,6 +86,13 @@ public float filterGlossyAlpha(float minPdf) {
     return blurPdf < 1.0 ? sqrt(1.0 - blurPdf) * 0.5 : 0.0;
 }
 
+// A mirror bounce is only taken from surfaces whose specular lobe is tight enough to act as a mirror:
+// stored roughness is GGX alpha, and 0.16 admits polished metal/stone (0.0817 at the default gloss) and
+// wet or pooled ground while rejecting the default rough terrain profile. The alignment tolerance keeps
+// the reflected ray on the sampled sun/moon direction within half precision's normal error.
+static const float MIRROR_BOUNCE_ROUGHNESS_MAX = 0.16;
+static const float MIRROR_BOUNCE_ALIGNMENT = 0.999;
+
 // Atmospheric transmittance LUT (RtSkyLut), also bound to world.rmiss at the same binding: raygen reads it
 // to colour the NEE sun/moonlight, the miss shader reads it to tint the visible discs and stars.
 // `firstSample` routes the first segment's seed-free radiance: the volume probes, the first vertex's
@@ -141,10 +148,6 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex, bool first
     bool waterFogOn = (worldPush.flags & WORLD_FLAG_WATER_FOG) != 0u; // the body's own in-scatter
     bool edgeFadeOn = (worldPush.flags & WORLD_FLAG_EDGE_FADE) != 0u; // the render edge's dissolve
     bool lodFadeOn = worldPush.lodFade.x > 0.0; // the traced LOD field's own far end
-    // Set when the path crosses a dielectric interface: the air segment right behind the glass also
-    // carries fog, which is what keeps aerial perspective alive when looking through panes. Consumed
-    // by the next fog evaluation, and kept alive across a crossing's own (non-air) segment.
-    bool fogAfterInterface = false;
     // Sky-disc gate (see world.rmiss): the sun/moon disc is shown to the primary ray and to rays spawned
     // by a specular/dielectric bounce (mirror reflections + refractions of the sun/moon), but hidden from
     // diffuse-sampled continuation rays — those are already covered by the sun NEE, so the tiny disc
@@ -207,10 +210,14 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex, bool first
         uint cullMask = bounce == 0 ? CULL_PRIMARY
                 : (showCelestial ? CULL_SECONDARY | CULL_SPECULAR : CULL_SECONDARY);
         bool firstSegment = bounce == seg.bounce;
+        // The camera segment is the eye's own stretch (bounce 0 of the primary record): it is the only
+        // segment that integrates participating media and composites the visible cloud layer. Segments
+        // behind a dielectric crossing or after a surface bounce carry surface radiance and Beer-Lambert
+        // absorption only, which keeps their rays free of fog marches, water probes and cloud marches.
+        bool cameraSegment = firstSegment && seg.bounce == 0;
         // The camera segment of a half-resolution-deck frame takes its cloud layer from cloud_half.rgen's
-        // image. Every sample of that segment traces the same ray, so they all read the same texel; deeper
-        // segments keep their own march, which is the only thing that describes their direction.
-        bool cloudExternal = firstSegment && seg.bounce == 0
+        // image. Every sample of that segment traces the same ray, so they all read the same texel.
+        bool cloudExternal = cameraSegment
                 && (worldPush.flags & WORLD_FLAG_CLOUD_HALF) != 0u;
 #ifdef CAUSTICA_ENABLE_EXT_SER
         // SER lifetime phase: keep paths that are not roulette-eligible, paths that may terminate via
@@ -218,10 +225,11 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex, bool first
         // the roulette switched off no path is ever roulette-terminated, so group 1 stays empty.
         uint pathPhaseHint = bounce >= maxBounces ? 2u : (rrOn && bounce >= rrStart ? 1u : 0u);
         traceRadianceReordered(cullMask, ro, 0.0, rd, 10000.0,
-                               showCelestial, rayConeWidth, rayConeSpread, pathPhaseHint, cloudExternal);
+                               showCelestial, rayConeWidth, rayConeSpread, pathPhaseHint, cloudExternal,
+                               cameraSegment);
 #else
         traceRadiance(cullMask, ro, 0.0, rd, 10000.0,
-                      showCelestial, rayConeWidth, rayConeSpread, false, cloudExternal);
+                      showCelestial, rayConeWidth, rayConeSpread, false, cloudExternal, cameraSegment);
 #endif
 
         if (payload.hitT < 0.0) {
@@ -240,19 +248,17 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex, bool first
                 break;
             }
 
-            // Fog stands in front of the sky: integrate the patchy band over the stretch the eye
-            // reaches, then attenuate the sky with the same transmittance, so a low band occludes the
-            // horizon. The uniform fog contributes nothing here — a ray that reaches the sky has no
-            // surface behind it to fog, and the atmosphere the miss shader returns already carries the
-            // aerial perspective.
-            if (CAUSTICA_VOLUME_PATH && (firstSegment || fogAfterInterface) && fogOn) {
+            // Fog stands in front of the sky on the camera segment: integrate the patchy band over the
+            // stretch the eye reaches, then attenuate the sky with the same transmittance, so a low band
+            // occludes the horizon. The uniform fog contributes nothing here — a ray that reaches the
+            // sky has no surface behind it to fog, and the atmosphere the miss shader returns already
+            // carries the aerial perspective.
+            if (CAUSTICA_VOLUME_PATH && cameraSegment && fogOn) {
                 float3 fogT = throughput;
                 float3 fogL = float3(0.0);
                 itrpFogLayer(ro, rd, max(worldPush.edgeFade.z * 1.4, 64.0), fogT, fogL, seed);
-                if (sharedMiss) prefixL += clampSample(fogL, bounce);
-                else L += clampSample(fogL, bounce);
+                prefixL += clampSample(fogL, bounce);
                 throughput = fogT;
-                fogAfterInterface = false;
             }
 
             // world.rmiss writes sky radiance (gradient + sun/moon disc + stars) into the payload's
@@ -280,69 +286,49 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex, bool first
             throughput *= exp(-medium.current.extinction * payload.hitT);
         }
 
-        // The water column's own in-scatter over the segment just travelled. It rides the same
-        // one-probe-per-path budget as the fog — the indirect walk's FIRST segment only (the primary
-        // pass already covers the camera's own underwater stretch as a prefix), evaluated by the first
-        // sample into the shared prefix. Deeper segments ride the attenuation alone: their throughput
-        // is already eaten, and a probe per bounce cost a third of the frame for second-order radiance.
-        if (CAUSTICA_VOLUME_PATH && medium.current.water && firstSegment && firstSample) {
-            if (waterFogOn) {
-                prefixL += clampSample(
-                        throughput * waterSegmentInScatter(ro, rd, payload.hitT, pix, medium.current), bounce);
-            }
+        // The water column's own in-scatter over the segment just travelled: camera segment only (when
+        // the camera is submerged), evaluated by the first sample into the shared prefix. Segments
+        // behind a crossing or after a bounce ride Beer-Lambert attenuation alone.
+        if (CAUSTICA_VOLUME_PATH && medium.current.water && cameraSegment && firstSample && waterFogOn) {
+            prefixL += clampSample(
+                    throughput * waterSegmentInScatter(ro, rd, payload.hitT, pix, medium.current), bounce);
         }
 
-        // The air volume in front of this hit: closed-form in-scatter over the segment, one shadow ray.
-        // Only while the stack medium is air — inside water or a dielectric the stack's own medium owns
-        // the volume, so mixing the air field in would double-count it. First segment only, matching
-        // the analytic tier's one-shadow-ray-per-pixel budget.
-        //
-        // Sun shafts ride the same two gates and the same stretch, from their own medium: they are the
-        // airlight of clear air, so they stay on when the fog is off. `segmentIsAir` is latched before
-        // either branch consumes the interface flag, so one crossing cannot licence both.
+        // The air volume in front of this hit, camera segment only and only while the stack medium is
+        // air — inside water or a dielectric the stack's own medium owns the volume, so mixing the air
+        // field in would double-count it.
         bool segmentIsAir = !any(medium.current.extinction > 0.0);
-        bool firstAirSegment = firstSegment || fogAfterInterface;
-        // The first segment's probes are shared — every sample's first ray is the same ray, so the
-        // first sample evaluates them into the prefix and the later samples skip them. The segment
-        // right behind a dielectric crossing is NOT shared: which sample sits behind the glass is the
-        // outcome of that sample's own Fresnel choice, so every sample evaluates its own.
-        bool airProbeSite = (firstSegment && firstSample) || fogAfterInterface;
-        if (CAUSTICA_VOLUME_PATH && firstAirSegment && fogOn && segmentIsAir) {
-            if (airProbeSite) {
+        if (CAUSTICA_VOLUME_PATH && cameraSegment && fogOn && segmentIsAir) {
+            if (firstSample) {
                 // The in-scatter accumulates along the segment, so it is added at the throughput the segment
                 // STARTED with; the attenuation below then applies to whatever lies behind it.
                 float3 fogT = throughput;
                 float3 fogL = float3(0.0);
                 itrpTransportMedium(ro, rd, payload.hitT, fogT, fogL, seed);
                 itrpFogLayer(ro, rd, payload.hitT, fogT, fogL, seed);
-                if (fogAfterInterface) L += clampSample(fogL, bounce);
-                else prefixL += clampSample(fogL, bounce);
+                prefixL += clampSample(fogL, bounce);
                 throughput = fogT;
-                fogAfterInterface = false;
             } else {
                 // A resample of the shared bounce-0 segment. Its in-scatter is already in the prefix,
                 // but this sample's own continuation still looks through the same air, so it pays the
                 // fog's transmittance. The patchy band's transmittance only exists where its march
-                // runs, which is the probe site above; the uniform fog's closed form is what a
+                // runs, which is the first-sample branch above; the uniform fog's closed form is what a
                 // resample can afford.
                 throughput *= itrpFogTransmittance(ro, rd, payload.hitT);
             }
         }
 
         // Rain's aerial perspective over the same stretch, from its own medium: it exists whether or
-        // not the fog dial is up, so it is a second blend rather than a gain on the first, and the one
-        // rule it shares with the fog is the sharing rule — the bounce-0 segment is one ray, so its
-        // in-scatter is evaluated by the first sample into the prefix and a resample pays only the
-        // transmittance. A segment right behind a pane keeps its own evaluation for the same reason
-        // the fog's does.
-        if (CAUSTICA_VOLUME_PATH && firstAirSegment && segmentIsAir
+        // not the fog dial is up, so it is a second blend rather than a gain on the first, and it follows
+        // the same camera-segment sharing rule — evaluated once into the prefix, with a resample paying
+        // only the closed-form transmittance.
+        if (CAUSTICA_VOLUME_PATH && cameraSegment && segmentIsAir
                 && (worldPush.flags & WORLD_FLAG_RAIN_FOG) != 0u) {
-            if (airProbeSite) {
+            if (firstSample) {
                 float3 rainT = throughput;
                 float3 rainL = float3(0.0);
                 itrpRainFog(rd, payload.hitT, rainT, rainL);
-                if (firstSegment) prefixL += clampSample(rainL, bounce);
-                else L += clampSample(rainL, bounce);
+                prefixL += clampSample(rainL, bounce);
                 throughput = rainT;
             } else {
                 throughput *= 1.0 - rainFogCoverage(payload.hitT);
@@ -512,7 +498,6 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex, bool first
                 } else {
                     mediumPop(medium);
                 }
-                fogAfterInterface = true;
             }
             showCelestial = true; // specular interface: the continuation ray may see the sun/moon disc
             if (rrOn && bounce >= rrStart) {
@@ -684,6 +669,10 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex, bool first
             // and the fog's sun legs read the same field. A geometry shadow that is already fully
             // opaque stays zero, so it does not pay for a cloud sample.
             if (max(vis.r, max(vis.g, vis.b)) > 0.0) {
+                // Height-field self-shadow rides flags as a transmittance factor on this celestial
+                // leg's NEE term, so block lights, sky bounces and RR's albedo guide stay untouched.
+                // The walk used the same unjittered body direction as celestialLight.dir.
+                vis *= payloadReliefShadow();
                 if ((worldPush.flags & WORLD_FLAG_CLOUD_SHADOW) != 0u) {
                     vis *= itrpCloudShadow(worldPush, p, lightDir);
                 }
@@ -705,6 +694,86 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex, bool first
                 float3 F = fresnelSchlick(vdh, F0);
                 brdf += (D * G) * F / (4.0 * ndv * ndl); // Cook–Torrance specular
                 L += clampSample(throughput * brdf * celestialLight.illuminance * ndl * vis, bounce);
+            }
+            // Mirror bounce: sunlight/moonlight that reaches a receiver after one specular reflection
+            // off an axis-aligned mirror plane. Direct NEE above only sees the straight sun/moon ray, so
+            // a mirror blocking or accompanying it contributes nothing there. Probe the three world-axis
+            // mirror orientations from the first receiver only: the reflected direction for each axis is
+            // fixed, and the hit itself confirms the mirror's real normal and near-specular material.
+            if (hitDepth == 0 && pc.mirrorBounceStrength > 0.0) {
+                float ndvReceiver = max(1.0e-4, dot(n, v));
+                uint probeCone = packHalf2(float2(rayConeWidth, rayConeSpread));
+                for (uint axis = 0u; axis < 3u; ++axis) {
+                    float3 axisNormal = axis == 0u ? float3(1.0, 0.0, 0.0)
+                            : axis == 1u ? float3(0.0, 1.0, 0.0)
+                            : float3(0.0, 0.0, 1.0);
+                    // Incidence cosine on an axis-aligned mirror is |dot(lightDir, axis)|: near zero means
+                    // the mirror is edge-on to the light and cannot reflect it toward the receiver.
+                    if (abs(dot(lightDir, axisNormal)) <= 1.0e-3) {
+                        continue;
+                    }
+                    float3 wi = reflect(lightDir, axisNormal);
+                    float ndlMirror = dot(n, wi);
+                    if (ndlMirror <= 0.0) {
+                        continue;
+                    }
+                    shadowRays++;
+                    Payload mirrorProbe = traceClosestProbe(CULL_SECONDARY, p, RAY_TMIN, wi, 10000.0,
+                            probeCone);
+                    if (mirrorProbe.hitT <= 0.0 || (mirrorProbe.flags & PAYLOAD_UNLIT) != 0u) {
+                        continue;
+                    }
+                    float3 mirrorN = unpackNormal(mirrorProbe);
+                    float cosI = dot(-wi, mirrorN);
+                    if (cosI <= 0.0 || dot(reflect(wi, mirrorN), lightDir) < MIRROR_BOUNCE_ALIGNMENT) {
+                        continue;
+                    }
+                    float mirrorRough = clamp(unpackHalf2(mirrorProbe.roughMetal).x, 0.0, 1.0);
+                    if (mirrorRough > MIRROR_BOUNCE_ROUGHNESS_MAX) {
+                        continue;
+                    }
+                    uint mirrorMaterial = mirrorProbe.flags & PAYLOAD_MATERIAL_MASK;
+                    float3 mirrorF = float3(0.0, 0.0, 0.0);
+                    if (mirrorMaterial == MATERIAL_OPAQUE) {
+                        mirrorF = fresnelSchlick(cosI, float3(mirrorProbe.f0));
+                    } else if (mirrorMaterial == MATERIAL_WATER
+                            || mirrorMaterial == MATERIAL_DIELECTRIC) {
+                        float ior = max(unpackHalf2(mirrorProbe.iorTransmission).x, 1.0);
+                        mirrorF = float3(waterReflectance(fresnelDielectric(cosI, 1.0, ior),
+                                mirrorMaterial == MATERIAL_WATER));
+                    }
+                    if (max(mirrorF.r, max(mirrorF.g, mirrorF.b)) <= 0.0) {
+                        continue;
+                    }
+                    float3 mirrorPos = p + wi * mirrorProbe.hitT;
+                    shadowRays++;
+                    VisibilityResult mirrorShadow = visibility(mirrorPos + mirrorN * SURF_BIAS,
+                            lightDir, 10000.0);
+                    float3 mirrorVis = mirrorShadow.transmittance;
+                    if (max(mirrorVis.r, max(mirrorVis.g, mirrorVis.b)) > 0.0) {
+                        if ((mirrorProbe.flags & PAYLOAD_RELIEF_SHADOW) != 0u) {
+                            mirrorVis *= float((mirrorProbe.flags >> PAYLOAD_RELIEF_SHADOW_SHIFT) & 255u)
+                                    * (1.0 / 255.0);
+                        }
+                        if ((worldPush.flags & WORLD_FLAG_CLOUD_SHADOW) != 0u) {
+                            mirrorVis *= itrpCloudShadow(worldPush, mirrorPos, lightDir);
+                        }
+                    }
+                    if (max(mirrorVis.r, max(mirrorVis.g, mirrorVis.b)) <= 0.0) {
+                        continue;
+                    }
+                    float3 mirrorBrdf = diffAlb * INV_PI;
+                    float3 hm = normalize(wi + v);
+                    float ndhm = max(0.0, dot(n, hm));
+                    float vdhm = max(0.0, dot(v, hm));
+                    float dm = ggxD(ndhm, rough);
+                    float gm = ggxG1(ndvReceiver, rough) * ggxG1(ndlMirror, rough);
+                    float3 fm = fresnelSchlick(vdhm, F0);
+                    mirrorBrdf += (dm * gm) * fm / (4.0 * ndvReceiver * ndlMirror);
+                    float3 mirrorLight = mirrorF * celestialLight.illuminance
+                            * (cosI * ndlMirror * pc.mirrorBounceStrength);
+                    L += clampSample(throughput * mirrorBrdf * mirrorLight * mirrorVis, bounce);
+                }
             }
         }
 

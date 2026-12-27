@@ -24,6 +24,12 @@ public struct VisibilityResult {
 // take their payload as a parameter and call the world_common forms directly; these exist so raygen-side
 // code reads the same as the payloadRoughness()/payloadEmission() accessors below it.
 public float3 payloadAlbedo() { return unpackAlbedo(payload); }
+// Height-field self-shadow for the directional celestial light only. Surfaces without relief leave the
+// flag clear and read as fully lit, so initialising a payload never darkens it.
+public float payloadReliefShadow() {
+    if ((payload.flags & PAYLOAD_RELIEF_SHADOW) == 0u) return 1.0;
+    return float((payload.flags >> PAYLOAD_RELIEF_SHADOW_SHIFT) & 255u) * (1.0 / 255.0);
+}
 public float3 payloadNormal() { return unpackNormal(payload); }
 /** Sky radiance on a miss — absolute scene units, full fp32. Only meaningful when hitT < 0. */
 public float3 payloadSky() { return unpackSky(payload); }

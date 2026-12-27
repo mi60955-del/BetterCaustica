@@ -107,7 +107,7 @@ public PathSegment tracePrimary(PathSegment seg,
                                                rayConeWidth, rayConeSpread, seed, bounce,
                                                showCelestial);
         traceRadiance(CULL_PRIMARY, ro, 0.0, rd, 10000.0,
-                      showCelestial, rayConeWidth, rayConeSpread, true, false);
+                      showCelestial, rayConeWidth, rayConeSpread, true, false, false);
 
         // The volume debug image rides on the camera ray's own trace, before the guide probes below
         // overwrite the payload's hit distance.

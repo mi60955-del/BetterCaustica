@@ -673,6 +673,83 @@ tasks.named("jar", Jar).configure {
 	}
 }
 
+// The photography module (camera bodies, lenses, the sensor model and the DNG writer) ships as its own
+// mod jar with its own mod id, so a renderer-only install does not carry the camera items and its
+// hundred megabytes of artwork. It compiles against the main source set because the RT bridge is a
+// plain public call rather than a mod-to-mod dependency, and it reads nothing from src/main's
+// resources, which keeps the renderer's jar byte-identical to what it was before this module existed.
+sourceSets {
+	photo {
+		java.srcDir "src/photo/java"
+		compileClasspath += sourceSets.main.output + sourceSets.main.compileClasspath
+	}
+}
+
+// Open Image Denoise: Intel's CPU denoiser used by the photography module for its optional OIDN denoise.
+// The Windows runtime is vendored under third_party/oidn/windows-x64 (or OIDN_DIR) and copied into the
+// photo module's resources, so the photo jar can extract it beside the camera code. A missing runtime is
+// not a build error: the camera simply reports OIDN denoise unavailable and leaves frames untouched.
+def oidnNativeGenRoot = layout.buildDirectory.dir("generated/photo-oidn-natives")
+def oidnNativeNames = [
+		"OpenImageDenoise.dll",
+		"OpenImageDenoise_core.dll",
+		"OpenImageDenoise_device_cpu.dll",
+		"tbb12.dll",
+		"tbbbind.dll",
+		"tbbbind_2_0.dll",
+		"tbbbind_2_5.dll",
+]
+def oidnNativeDirProvider = providers.environmentVariable("OIDN_DIR").map { file(it) }
+		.orElse(layout.projectDirectory.dir("third_party/oidn/windows-x64").asFile)
+def bundleOidnNatives = tasks.register("bundleOidnNatives") {
+	group = "build"
+	description = "Bundles the Open Image Denoise runtime into the photography module's resources."
+
+	inputs.property "oidnNativeNames", oidnNativeNames
+	outputs.dir(oidnNativeGenRoot)
+	outputs.upToDateWhen { false }
+
+	doLast {
+		delete(oidnNativeGenRoot)
+		def root = oidnNativeDirProvider.get()
+		def present = oidnNativeNames.findAll { new File(root, it).isFile() }
+		if (present.empty) {
+			logger.lifecycle("OIDN runtime not found in ${root}: camera OIDN denoise will not be bundled.")
+			return
+		}
+		def missing = oidnNativeNames - present
+		if (!missing.empty) {
+			logger.warn("OIDN runtime in ${root} is incomplete (missing ${missing.join(', ')}); camera OIDN denoise will not be bundled.")
+			return
+		}
+		def target = new File(oidnNativeGenRoot.get().asFile, "bettercaustica_photo/natives/windows-x64")
+		copy {
+			from(root) {
+				include oidnNativeNames
+			}
+			into target
+		}
+		logger.lifecycle("Bundled Open Image Denoise runtime from ${root} into ${target}.")
+	}
+}
+
+sourceSets.photo.resources.srcDir(files(oidnNativeGenRoot).builtBy(bundleOidnNatives))
+
+tasks.register("photoJar", Jar) {
+	group = "build"
+	description = "Packages the photography module as its own mod jar."
+	archiveBaseName = "bettercaustica-photo"
+	archiveVersion = project.mod_version
+	from sourceSets.photo.output
+	from(rootProject.files("COPYING", "COPYING.LESSER", "THIRD_PARTY_NOTICES.md")) {
+		into "META-INF"
+	}
+}
+
+tasks.named("assemble") {
+	dependsOn "photoJar"
+}
+
 publishing {
 	publications {
 		create("mavenJava", MavenPublication) {

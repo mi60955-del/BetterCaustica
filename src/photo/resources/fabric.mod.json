@@ -1,0 +1,53 @@
+{
+  "schemaVersion": 1,
+  "id": "bettercaustica_photo",
+  "version": "1.0.2",
+  "name": "梦幻摄影 / Dream Studio",
+  "description": "Photographs traced by the Caustica renderer: body, lens and sensor simulate the exposure, and the lens is the ray tracer's own aperture.",
+  "icon": "assets/bettercaustica_photo/icon.png",
+  "environment": "*",
+  "mixins": [
+    "bettercaustica_photo.mixins.json"
+  ],
+  "entrypoints": {
+    "main": [
+      "dev.comfyfluffy.caustica.photo.CameraEquipment"
+    ],
+    "client": [
+      "dev.comfyfluffy.caustica.photo.CameraClient"
+    ],
+    "modmenu": [
+      "dev.comfyfluffy.caustica.photo.PhotoModMenu"
+    ]
+  },
+  "depends": {
+    "minecraft": "26.2",
+    "java": ">=25",
+    "fabricloader": ">=0.19.3",
+    "fabric-command-api-v2": "*",
+    "fabric-events-interaction-v0": "*",
+    "fabric-key-mapping-api-v1": "*",
+    "fabric-creative-tab-api-v1": "*",
+    "fabric-menu-api-v1": "*",
+    "fabric-networking-api-v1": "*",
+    "fabric-lifecycle-events-v1": "*",
+    "bettercaustica": ">=0.1.4"
+  },
+  "suggests": {
+    "iris": ">=1.11.5"
+  },
+  "authors": [
+    "Min_Verstappen_"
+  ],
+  "license": "LGPL-3.0-only",
+  "contact": {
+    "homepage": "https://modrinth.com/project/dream-studio"
+  },
+  "custom": {
+    "modmenu": {
+      "links": {
+        "modmenu.bettercaustica_photo.modrinth": "https://modrinth.com/project/dream-studio"
+      }
+    }
+  }
+}

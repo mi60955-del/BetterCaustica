@@ -1,0 +1,9 @@
+{
+  "parent": "bettercaustica_photo:item/nikon_z8",
+  "display": {
+    "gui": {
+      "rotation": [24, 150, 0],
+      "scale": [2, 2, 2]
+    }
+  }
+}
