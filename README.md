@@ -14,7 +14,7 @@ NVIDIA DLSS features while keeping Minecraft's familiar UI and gameplay intact.
 Both are early software. Expect bugs, missing visual cases, and frequent
 changes while the renderer is being built.
 
-![Caustica ray-traced Minecraft scene](docs/gallery/2026-11-28_13.48.18.jpg)
+![Caustica ray-traced Minecraft scene](docs/gallery/2026-12-27_15.58.52.jpg)
 
 ## What this fork adds
 
